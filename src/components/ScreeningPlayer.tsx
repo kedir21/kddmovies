@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   X,
   ChevronRight,
@@ -6,11 +6,22 @@ import {
   ShieldCheck,
   ShieldOff,
   Server,
+  Loader2,
+  Subtitles,
+  Film,
+  BookOpen,
 } from 'lucide-react';
 import { motion } from 'motion/react';
 import { FilmItem } from '../types/cinema';
+import {
+  MovieBoxCandidate,
+  MovieBoxResolveResponse,
+  buildMovieBoxProxyUrl,
+  buildMovieBoxSubtitleUrl,
+  resolveMovieBoxStream,
+} from '../services/moviebox';
 
-type StreamSource = 'thugtv' | 'vidstuck';
+type StreamSource = 'thugtv' | 'vidstuck' | 'moviebox';
 
 interface ScreeningPlayerProps {
   film: FilmItem;
@@ -18,12 +29,16 @@ interface ScreeningPlayerProps {
   initialEpisode?: number;
   episodeTitle?: string;
   onClose: () => void;
+  onOpenDocs?: () => void;
 }
 
 const STREAM_SOURCES: Array<{ id: StreamSource; label: string }> = [
   { id: 'thugtv', label: 'ThugTV' },
   { id: 'vidstuck', label: 'VidStuck' },
+  { id: 'moviebox', label: 'MovieBox' },
 ];
+
+const SUBTITLE_PREF_KEY = 'kd_movies_sub_lang';
 
 export function ScreeningPlayer({
   film,
@@ -31,21 +46,88 @@ export function ScreeningPlayer({
   initialEpisode = 1,
   episodeTitle,
   onClose,
+  onOpenDocs,
 }: ScreeningPlayerProps) {
   const [season, setSeason] = useState(initialSeason);
   const [episode, setEpisode] = useState(initialEpisode);
   const [source, setSource] = useState<StreamSource>('thugtv');
   const [adblockEnabled, setAdblockEnabled] = useState(true);
 
+  // MovieBox direct stream state
+  const [mbLoading, setMbLoading] = useState(false);
+  const [mbError, setMbError] = useState<string | null>(null);
+  const [mbData, setMbData] = useState<MovieBoxResolveResponse | null>(null);
+  const [mbCandidates, setMbCandidates] = useState<MovieBoxCandidate[]>([]);
+  const [mbSelectedCandidate, setMbSelectedCandidate] = useState<{
+    subjectId: string;
+    detailPath: string;
+  } | null>(null);
+  const [mbResolution, setMbResolution] = useState<string>('best');
+  const [mbSubLang, setMbSubLang] = useState<string>(() => {
+    try {
+      return window.localStorage.getItem(SUBTITLE_PREF_KEY) || 'en';
+    } catch {
+      return 'en';
+    }
+  });
+
+  const videoRef = useRef<HTMLVideoElement>(null);
+
   useEffect(() => {
     setSeason(initialSeason);
     setEpisode(initialEpisode);
+    setMbSelectedCandidate(null);
   }, [film.tmdbId, initialSeason, initialEpisode]);
 
   useEffect(() => {
+    try {
+      window.localStorage.setItem(SUBTITLE_PREF_KEY, mbSubLang);
+    } catch {
+      // Ignore storage errors
+    }
+  }, [mbSubLang]);
+
+  // Keyboard shortcuts (Esc to close + MovieBox HTML5 player controls)
+  useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') onClose();
+      if (e.key === 'Escape') {
+        onClose();
+        return;
+      }
+
+      if (source !== 'moviebox' || !videoRef.current) return;
+      const target = e.target as HTMLElement | null;
+      if (
+        target &&
+        (target.tagName === 'INPUT' ||
+          target.tagName === 'SELECT' ||
+          target.tagName === 'TEXTAREA')
+      ) {
+        return;
+      }
+
+      const vid = videoRef.current;
+      if (e.key === ' ' || e.key.toLowerCase() === 'k') {
+        e.preventDefault();
+        if (vid.paused) vid.play().catch(() => {});
+        else vid.pause();
+      } else if (e.key === 'ArrowRight') {
+        e.preventDefault();
+        vid.currentTime = Math.min(vid.duration || vid.currentTime + 5, vid.currentTime + 5);
+      } else if (e.key === 'ArrowLeft') {
+        e.preventDefault();
+        vid.currentTime = Math.max(0, vid.currentTime - 5);
+      } else if (e.key.toLowerCase() === 'm') {
+        vid.muted = !vid.muted;
+      } else if (e.key.toLowerCase() === 'f') {
+        if (document.fullscreenElement) {
+          document.exitFullscreen().catch(() => {});
+        } else {
+          vid.requestFullscreen?.().catch(() => {});
+        }
+      }
     };
+
     window.addEventListener('keydown', handleKeyDown);
     const prevOverflow = document.body.style.overflow;
     document.body.style.overflow = 'hidden';
@@ -54,7 +136,7 @@ export function ScreeningPlayer({
       window.removeEventListener('keydown', handleKeyDown);
       document.body.style.overflow = prevOverflow;
     };
-  }, [onClose]);
+  }, [onClose, source]);
 
   // Block unexpected popup windows triggered from parent context while Ad-Shield is active
   useEffect(() => {
@@ -65,6 +147,53 @@ export function ScreeningPlayer({
       window.open = originalOpen;
     };
   }, [adblockEnabled]);
+
+  const loadMovieBox = useCallback(async () => {
+    setMbLoading(true);
+    setMbError(null);
+    try {
+      const resolved = await resolveMovieBoxStream({
+        title: film.title,
+        year: film.year,
+        kind: film.kind,
+        se: season,
+        ep: episode,
+        subjectId: mbSelectedCandidate?.subjectId,
+        detailPath: mbSelectedCandidate?.detailPath,
+      });
+      setMbData(resolved);
+      if (resolved.candidates.length > 0) {
+        setMbCandidates(resolved.candidates);
+      }
+      if (resolved.sources.length > 0) {
+        const preferred =
+          resolved.sources.find((s) => s.resolution === '1080p')?.resolution ||
+          resolved.sources[0].resolution ||
+          'best';
+        setMbResolution(preferred);
+      }
+      if (!resolved.has_resource || resolved.sources.length === 0) {
+        setMbError(
+          'MovieBox returned no playable MP4 stream for this title or episode.'
+        );
+      }
+    } catch (err) {
+      setMbData(null);
+      setMbError(
+        err instanceof Error
+          ? err.message
+          : 'Unable to resolve MovieBox stream.'
+      );
+    } finally {
+      setMbLoading(false);
+    }
+  }, [film.title, film.year, film.kind, season, episode, mbSelectedCandidate]);
+
+  useEffect(() => {
+    if (source === 'moviebox') {
+      loadMovieBox();
+    }
+  }, [source, loadMovieBox]);
 
   const isSeries = film.kind === 'series';
 
@@ -79,11 +208,28 @@ export function ScreeningPlayer({
 
   const totalSeasons = Math.max(film.seasons || film.seasonsList?.length || 1, 1);
 
-  // Sandbox omits allow-popups, allow-popups-to-escape-sandbox, and allow-top-navigation
-  // to block pop-under ads and forced ad redirects.
   const sandboxPolicy = adblockEnabled
     ? 'allow-scripts allow-same-origin allow-forms allow-presentation allow-encrypted-media'
     : undefined;
+
+  const movieboxVideoUrl =
+    mbData && mbData.has_resource && mbData.sources.length > 0
+      ? buildMovieBoxProxyUrl(
+          mbData.matched.subject_id,
+          mbData.matched.detail_path,
+          mbData.se,
+          mbData.ep,
+          mbResolution
+        )
+      : '';
+
+  const availableCaptions = mbData?.captions || [];
+  const activeCaption =
+    mbSubLang !== 'off'
+      ? availableCaptions.find(
+          (c) => c.lan.toLowerCase() === mbSubLang.toLowerCase()
+        )
+      : undefined;
 
   return (
     <motion.div
@@ -111,7 +257,7 @@ export function ScreeningPlayer({
         </div>
 
         <div className="flex flex-wrap items-center gap-2.5 shrink-0">
-          {/* Source Selector (ThugTV / VidStuck) */}
+          {/* Source Selector (ThugTV / VidStuck / MovieBox) */}
           <div
             role="group"
             aria-label="Stream source"
@@ -137,28 +283,76 @@ export function ScreeningPlayer({
             })}
           </div>
 
-          {/* Ad-Shield Toggle */}
-          <button
-            type="button"
-            onClick={() => setAdblockEnabled((prev) => !prev)}
-            title={
-              adblockEnabled
-                ? 'Popup & redirect blocker active. Click to switch to unrestricted mode if a source needs it.'
-                : 'Ad-Shield disabled. Click to block embed popups and redirects.'
-            }
-            className={`inline-flex h-9 items-center gap-1.5 rounded-full border px-3.5 text-xs font-medium transition-colors whitespace-nowrap cursor-pointer ${
-              adblockEnabled
-                ? 'border-[#D4AF6A]/60 bg-[#D4AF6A]/15 text-[#E2C285]'
-                : 'border-white/15 bg-white/[0.04] text-[#9C9A94] hover:text-[#F5F2EB]'
-            }`}
-          >
-            {adblockEnabled ? (
-              <ShieldCheck className="h-3.5 w-3.5" />
-            ) : (
-              <ShieldOff className="h-3.5 w-3.5" />
-            )}
-            <span>{adblockEnabled ? 'Adblock On' : 'Adblock Off'}</span>
-          </button>
+          {/* MovieBox-specific Quality & Subtitle Controls */}
+          {source === 'moviebox' && mbData && mbData.sources.length > 0 && (
+            <>
+              <select
+                aria-label="Stream quality"
+                value={mbResolution}
+                onChange={(e) => setMbResolution(e.target.value)}
+                className="h-9 rounded-full border border-white/15 bg-[#0E1013] px-3 font-mono text-xs text-[#F5F2EB] focus:border-[#D4AF6A] focus:outline-none cursor-pointer"
+              >
+                {mbData.sources.map((src, idx) => {
+                  const label = src.resolution || `Stream ${idx + 1}`;
+                  return (
+                    <option key={`${label}-${idx}`} value={label}>
+                      {label}
+                    </option>
+                  );
+                })}
+              </select>
+
+              {availableCaptions.length > 0 && (
+                <div className="inline-flex h-9 items-center gap-1.5 rounded-full border border-white/15 bg-[#0E1013] px-3 text-xs text-[#F5F2EB]">
+                  <Subtitles className="h-3.5 w-3.5 text-[#D4AF6A]" />
+                  <select
+                    aria-label="Subtitle language"
+                    value={activeCaption ? activeCaption.lan : 'off'}
+                    onChange={(e) => setMbSubLang(e.target.value)}
+                    className="bg-transparent text-xs text-[#F5F2EB] focus:outline-none cursor-pointer"
+                  >
+                    <option value="off" className="bg-[#0E1013]">
+                      Subtitles Off
+                    </option>
+                    {availableCaptions.map((cap) => (
+                      <option
+                        key={cap.lan}
+                        value={cap.lan}
+                        className="bg-[#0E1013]"
+                      >
+                        {cap.lanName || cap.lan.toUpperCase()}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              )}
+            </>
+          )}
+
+          {/* Ad-Shield Toggle (only relevant for iframe embed sources) */}
+          {source !== 'moviebox' && (
+            <button
+              type="button"
+              onClick={() => setAdblockEnabled((prev) => !prev)}
+              title={
+                adblockEnabled
+                  ? 'Popup & redirect blocker active. Click to switch to unrestricted mode if a source needs it.'
+                  : 'Ad-Shield disabled. Click to block embed popups and redirects.'
+              }
+              className={`inline-flex h-9 items-center gap-1.5 rounded-full border px-3.5 text-xs font-medium transition-colors whitespace-nowrap cursor-pointer ${
+                adblockEnabled
+                  ? 'border-[#D4AF6A]/60 bg-[#D4AF6A]/15 text-[#E2C285]'
+                  : 'border-white/15 bg-white/[0.04] text-[#9C9A94] hover:text-[#F5F2EB]'
+              }`}
+            >
+              {adblockEnabled ? (
+                <ShieldCheck className="h-3.5 w-3.5" />
+              ) : (
+                <ShieldOff className="h-3.5 w-3.5" />
+              )}
+              <span>{adblockEnabled ? 'Adblock On' : 'Adblock Off'}</span>
+            </button>
+          )}
 
           {/* TV Season & Episode Controls */}
           {isSeries && (
@@ -225,22 +419,123 @@ export function ScreeningPlayer({
         </div>
       </div>
 
-      {/* Center Video Embed Viewport */}
+      {/* MovieBox Alternate Match Selector (if multiple matches / dubs exist) */}
+      {source === 'moviebox' && mbCandidates.length > 1 && (
+        <div className="mx-auto mt-2 flex w-full max-w-[1160px] items-center gap-2 overflow-x-auto no-scrollbar text-xs">
+          <span className="text-[#8E8C86] whitespace-nowrap shrink-0">
+            MovieBox Match:
+          </span>
+          {mbCandidates.slice(0, 5).map((cand) => {
+            const isMatched = mbData?.matched.subject_id === cand.subject_id;
+            return (
+              <button
+                key={cand.subject_id}
+                type="button"
+                onClick={() =>
+                  setMbSelectedCandidate({
+                    subjectId: cand.subject_id,
+                    detailPath: cand.slug,
+                  })
+                }
+                className={`rounded-md border px-2.5 py-1 text-[11px] transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                  isMatched
+                    ? 'border-[#D4AF6A]/60 bg-[#D4AF6A]/15 text-[#E2C285]'
+                    : 'border-white/10 bg-white/[0.03] text-[#9C9A94] hover:text-[#F5F2EB]'
+                }`}
+              >
+                {cand.name}
+              </button>
+            );
+          })}
+        </div>
+      )}
+
+      {/* Center Video Viewport */}
       <div className="mx-auto my-auto flex w-full max-w-[1160px] items-center justify-center py-4">
         <div className="relative aspect-video w-full overflow-hidden rounded-xl border border-white/[0.1] bg-black shadow-[0_32px_90px_rgba(0,0,0,0.9)]">
-          <iframe
-            key={`${embedUrl}-${adblockEnabled ? 'shield' : 'open'}`}
-            src={embedUrl}
-            title={`${film.title} stream`}
-            width="960"
-            height="540"
-            frameBorder="0"
-            sandbox={sandboxPolicy}
-            allow="autoplay; fullscreen; picture-in-picture; encrypted-media"
-            allowFullScreen
-            referrerPolicy="origin"
-            className="h-full w-full border-0"
-          />
+          {source === 'moviebox' ? (
+            mbLoading ? (
+              <div className="flex h-full w-full flex-col items-center justify-center gap-3 text-sm text-[#C8C4BA]">
+                <Loader2 className="h-7 w-7 animate-spin text-[#D4AF6A]" />
+                <span>Resolving MovieBox direct MP4 stream & captions...</span>
+              </div>
+            ) : mbError || !movieboxVideoUrl ? (
+              <div className="flex h-full w-full flex-col items-center justify-center px-6 text-center">
+                <Film className="mb-3 h-8 w-8 text-[#D4AF6A]/70" strokeWidth={1.35} />
+                <p className="font-serif text-2xl text-[#F5F2EB]">
+                  MovieBox stream unavailable
+                </p>
+                <p className="mt-2 max-w-md text-xs leading-relaxed text-[#9C9A94]">
+                  {mbError || 'No direct stream returned for this selection.'}
+                </p>
+                <div className="mt-5 flex flex-wrap items-center justify-center gap-3">
+                  <button
+                    type="button"
+                    onClick={loadMovieBox}
+                    className="h-9 rounded-md border border-white/15 bg-white/[0.05] px-4 text-xs font-medium text-[#F5F2EB] hover:border-[#D4AF6A]/60 cursor-pointer"
+                  >
+                    Retry MovieBox
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setSource('thugtv')}
+                    className="h-9 rounded-md bg-[#D4AF6A] px-4 text-xs font-semibold text-[#090A0B] hover:bg-[#E2C285] cursor-pointer"
+                  >
+                    Switch to ThugTV
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setSource('vidstuck')}
+                    className="h-9 rounded-md border border-white/15 bg-white/[0.05] px-4 text-xs font-medium text-[#F5F2EB] hover:border-[#D4AF6A]/60 cursor-pointer"
+                  >
+                    Switch to VidStuck
+                  </button>
+                </div>
+              </div>
+            ) : (
+              <video
+                ref={videoRef}
+                key={movieboxVideoUrl}
+                src={movieboxVideoUrl}
+                controls
+                autoPlay
+                playsInline
+                crossOrigin="anonymous"
+                className="h-full w-full bg-black"
+              >
+                {activeCaption && mbData && (
+                  <track
+                    key={`${activeCaption.lan}-${mbData.matched.subject_id}`}
+                    kind="subtitles"
+                    label={activeCaption.lanName || activeCaption.lan.toUpperCase()}
+                    srcLang={activeCaption.lan}
+                    src={buildMovieBoxSubtitleUrl(
+                      mbData.matched.subject_id,
+                      activeCaption.lan,
+                      mbData.matched.detail_path,
+                      mbData.se,
+                      mbData.ep
+                    )}
+                    default
+                  />
+                )}
+              </video>
+            )
+          ) : (
+            <iframe
+              key={`${embedUrl}-${adblockEnabled ? 'shield' : 'open'}`}
+              src={embedUrl}
+              title={`${film.title} stream`}
+              width="960"
+              height="540"
+              frameBorder="0"
+              sandbox={sandboxPolicy}
+              allow="autoplay; fullscreen; picture-in-picture; encrypted-media"
+              allowFullScreen
+              referrerPolicy="origin"
+              className="h-full w-full border-0"
+            />
+          )}
         </div>
       </div>
 
@@ -248,11 +543,28 @@ export function ScreeningPlayer({
       <div className="mx-auto flex w-full max-w-[1160px] flex-wrap items-center justify-between gap-2 text-xs text-[#7D7B75]">
         <span>
           {film.director} · {film.year} · Source:{' '}
-          {source === 'vidstuck' ? 'VidStuck' : 'ThugTV'}
+          {source === 'vidstuck'
+            ? 'VidStuck'
+            : source === 'moviebox'
+              ? 'MovieBox (Direct MP4 Proxy)'
+              : 'ThugTV'}
         </span>
-        <span className="font-mono tabular-nums">
-          TMDB #{film.tmdbId}
-        </span>
+
+        <div className="flex items-center gap-4">
+          {onOpenDocs && (
+            <button
+              type="button"
+              onClick={onOpenDocs}
+              className="inline-flex items-center gap-1.5 text-[#9C9A94] transition-colors hover:text-[#D4AF6A] cursor-pointer"
+            >
+              <BookOpen className="h-3.5 w-3.5" />
+              <span>API Docs</span>
+            </button>
+          )}
+          <span className="font-mono tabular-nums">
+            TMDB #{film.tmdbId}
+          </span>
+        </div>
       </div>
     </motion.div>
   );

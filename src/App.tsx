@@ -25,6 +25,7 @@ import {
 import { FilmDetailView } from './components/FilmDetailView';
 import { ScreeningPlayer } from './components/ScreeningPlayer';
 import { SearchModal } from './components/SearchModal';
+import { ApiDocsModal } from './components/ApiDocsModal';
 import { useTVDpadNavigation } from './hooks/useTVDpadNavigation';
 
 const WATCHLIST_ITEMS_STORAGE_KEY = 'kd_movies_watchlist_v1';
@@ -113,6 +114,7 @@ export default function App() {
     episodeTitle?: string;
   } | null>(null);
   const [searchOpen, setSearchOpen] = useState(false);
+  const [docsOpen, setDocsOpen] = useState(false);
   const [focusedCollectionId, setFocusedCollectionId] = useState<string | null>(
     null
   );
@@ -684,6 +686,13 @@ export default function App() {
             >
               Collections
             </button>
+            <button
+              type="button"
+              onClick={() => setDocsOpen(true)}
+              className="hover:text-[#D4AF6A] cursor-pointer"
+            >
+              API Docs
+            </button>
             <span className="text-[#5C5A55]">© 2026 KD Movies</span>
           </div>
         </div>
@@ -713,6 +722,7 @@ export default function App() {
             initialEpisode={playingState.episode}
             episodeTitle={playingState.episodeTitle}
             onClose={() => setPlayingState(null)}
+            onOpenDocs={() => setDocsOpen(true)}
           />
         )}
       </AnimatePresence>
@@ -726,6 +736,11 @@ export default function App() {
             onSelectFilm={handleSelectFilm}
           />
         )}
+      </AnimatePresence>
+
+      {/* MovieBox API & Video Sources Documentation */}
+      <AnimatePresence>
+        {docsOpen && <ApiDocsModal onClose={() => setDocsOpen(false)} />}
       </AnimatePresence>
     </div>
   );
