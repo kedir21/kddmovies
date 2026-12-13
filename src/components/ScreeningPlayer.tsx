@@ -10,11 +10,13 @@ import {
   Subtitles,
   Film,
   BookOpen,
+  Languages,
 } from 'lucide-react';
 import { motion } from 'motion/react';
 import { FilmItem } from '../types/cinema';
 import {
   MovieBoxCandidate,
+  MovieBoxDubVariant,
   MovieBoxResolveResponse,
   buildMovieBoxProxyUrl,
   buildMovieBoxSubtitleUrl,
@@ -58,9 +60,10 @@ export function ScreeningPlayer({
   const [mbError, setMbError] = useState<string | null>(null);
   const [mbData, setMbData] = useState<MovieBoxResolveResponse | null>(null);
   const [mbCandidates, setMbCandidates] = useState<MovieBoxCandidate[]>([]);
+  const [mbDubs, setMbDubs] = useState<MovieBoxDubVariant[]>([]);
   const [mbSelectedCandidate, setMbSelectedCandidate] = useState<{
     subjectId: string;
-    detailPath: string;
+    detailPath?: string;
   } | null>(null);
   const [mbResolution, setMbResolution] = useState<string>('best');
   const [mbSubLang, setMbSubLang] = useState<string>(() => {
@@ -77,6 +80,7 @@ export function ScreeningPlayer({
     setSeason(initialSeason);
     setEpisode(initialEpisode);
     setMbSelectedCandidate(null);
+    setMbDubs([]);
   }, [film.tmdbId, initialSeason, initialEpisode]);
 
   useEffect(() => {
@@ -165,10 +169,17 @@ export function ScreeningPlayer({
       if (resolved.candidates.length > 0) {
         setMbCandidates(resolved.candidates);
       }
+      if (resolved.dubs && resolved.dubs.length > 0) {
+        setMbDubs(resolved.dubs);
+      }
       if (resolved.sources.length > 0) {
+        const h264Sources = resolved.sources.filter(
+          (s) => !s.codec || !s.codec.toLowerCase().includes('hevc')
+        );
+        const pool = h264Sources.length > 0 ? h264Sources : resolved.sources;
         const preferred =
-          resolved.sources.find((s) => s.resolution === '1080p')?.resolution ||
-          resolved.sources[0].resolution ||
+          pool.find((s) => s.resolution === '1080p')?.resolution ||
+          pool[0].resolution ||
           'best';
         setMbResolution(preferred);
       }
@@ -283,7 +294,7 @@ export function ScreeningPlayer({
             })}
           </div>
 
-          {/* MovieBox-specific Quality & Subtitle Controls */}
+          {/* MovieBox-specific Quality, Audio Dub & Subtitle Controls */}
           {source === 'moviebox' && mbData && mbData.sources.length > 0 && (
             <>
               <select
@@ -293,14 +304,42 @@ export function ScreeningPlayer({
                 className="h-9 rounded-full border border-white/15 bg-[#0E1013] px-3 font-mono text-xs text-[#F5F2EB] focus:border-[#D4AF6A] focus:outline-none cursor-pointer"
               >
                 {mbData.sources.map((src, idx) => {
-                  const label = src.resolution || `Stream ${idx + 1}`;
+                  const resValue = src.resolution || 'best';
+                  const codecTag = src.codec ? ` · ${src.codec.toUpperCase()}` : '';
                   return (
-                    <option key={`${label}-${idx}`} value={label}>
-                      {label}
+                    <option key={`${resValue}-${idx}`} value={resValue}>
+                      {resValue}
+                      {codecTag}
                     </option>
                   );
                 })}
               </select>
+
+              {mbDubs.length > 1 && (
+                <div className="inline-flex h-9 items-center gap-1.5 rounded-full border border-white/15 bg-[#0E1013] px-3 text-xs text-[#F5F2EB]">
+                  <Languages className="h-3.5 w-3.5 text-[#D4AF6A]" />
+                  <select
+                    aria-label="Audio dub language"
+                    value={mbData.matched.subject_id}
+                    onChange={(e) =>
+                      setMbSelectedCandidate({
+                        subjectId: e.target.value,
+                      })
+                    }
+                    className="bg-transparent text-xs text-[#F5F2EB] focus:outline-none cursor-pointer"
+                  >
+                    {mbDubs.map((dub) => (
+                      <option
+                        key={dub.subject_id}
+                        value={dub.subject_id}
+                        className="bg-[#0E1013]"
+                      >
+                        {dub.lan_name}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              )}
 
               {availableCaptions.length > 0 && (
                 <div className="inline-flex h-9 items-center gap-1.5 rounded-full border border-white/15 bg-[#0E1013] px-3 text-xs text-[#F5F2EB]">

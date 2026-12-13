@@ -7,10 +7,12 @@ import {
   ExternalLink,
   CheckCircle2,
   AlertCircle,
+  KeyRound,
 } from 'lucide-react';
 import { motion } from 'motion/react';
 import {
   MovieBoxDocsSpec,
+  MovieBoxProviderEntry,
   MovieBoxProvidersSnapshot,
   fetchMovieBoxDocs,
   fetchMovieBoxProviders,
@@ -27,10 +29,59 @@ const TESTABLE_ENDPOINTS = [
   { label: 'GET /api/moviebox/providers', path: '/api/moviebox/providers' },
   { label: 'GET /api/moviebox/home', path: '/api/moviebox/home' },
   {
-    label: 'GET /api/moviebox/search?q=Inception',
-    path: '/api/moviebox/search?q=Inception',
+    label: 'GET /api/moviebox/search?q=Game+of+Thrones',
+    path: '/api/moviebox/search?q=Game%20of%20Thrones',
+  },
+  {
+    label: 'GET /api/moviebox/dubs/2036860087691609120',
+    path: '/api/moviebox/dubs/2036860087691609120',
   },
 ];
+
+function ProviderTable({ rows }: { rows: MovieBoxProviderEntry[] }) {
+  return (
+    <div className="overflow-x-auto">
+      <table className="w-full text-left text-xs">
+        <thead>
+          <tr className="border-b border-white/[0.08] text-[#8E8C86]">
+            <th className="py-2.5 pr-4 font-medium">Endpoint / Mirror</th>
+            <th className="py-2.5 pr-4 font-medium">State</th>
+            <th className="py-2.5 pr-4 font-medium">Latency</th>
+            <th className="py-2.5 pr-4 font-medium">Success / Fail</th>
+            <th className="py-2.5 font-medium">Last Error</th>
+          </tr>
+        </thead>
+        <tbody className="divide-y divide-white/[0.06] tabular-nums">
+          {rows.map((prov) => (
+            <tr key={prov.host}>
+              <td className="py-2.5 pr-4 font-mono text-[#F5F2EB]">{prov.host}</td>
+              <td className="py-2.5 pr-4">
+                {prov.alive && !prov.circuit_open ? (
+                  <span className="inline-flex items-center gap-1.5 text-emerald-400">
+                    <CheckCircle2 className="h-3.5 w-3.5" />
+                    Healthy
+                  </span>
+                ) : (
+                  <span className="inline-flex items-center gap-1.5 text-amber-400">
+                    <AlertCircle className="h-3.5 w-3.5" />
+                    {prov.circuit_open ? 'Circuit Open' : 'Degraded'}
+                  </span>
+                )}
+              </td>
+              <td className="py-2.5 pr-4 font-mono text-[#C8C4BA]">
+                {prov.avg_latency_ms > 0 ? `${prov.avg_latency_ms} ms` : '—'}
+              </td>
+              <td className="py-2.5 pr-4 font-mono text-[#C8C4BA]">
+                {prov.total_success} / {prov.total_failure}
+              </td>
+              <td className="py-2.5 text-[#8E8C86]">{prov.last_error || '—'}</td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
+    </div>
+  );
+}
 
 export function ApiDocsModal({ onClose }: ApiDocsModalProps) {
   const [docs, setDocs] = useState<MovieBoxDocsSpec | null>(null);
@@ -109,6 +160,12 @@ export function ApiDocsModal({ onClose }: ApiDocsModalProps) {
     return acc;
   }, {});
 
+  const totalHealthy =
+    (providers?.healthy ?? 0) + (providers?.mobile_cluster?.healthy ?? 0);
+  const totalCount =
+    (providers?.provider_count ?? 7) +
+    (providers?.mobile_cluster?.provider_count ?? 8);
+
   return (
     <motion.div
       initial={{ opacity: 0 }}
@@ -128,7 +185,7 @@ export function ApiDocsModal({ onClose }: ApiDocsModalProps) {
               Video Sources & REST Documentation
             </p>
             <h2 className="font-serif text-2xl font-medium text-[#F5F2EB]">
-              MovieBox API Pro Integration
+              MovieBox Dual-Layer BFF Integration
             </h2>
           </div>
 
@@ -148,28 +205,44 @@ export function ApiDocsModal({ onClose }: ApiDocsModalProps) {
         <section className="grid grid-cols-1 gap-6 rounded-xl border border-white/[0.08] bg-[#0F1114] p-6 lg:grid-cols-12">
           <div className="space-y-3 lg:col-span-7">
             <p className="text-xs font-medium tracking-[0.1em] uppercase text-[#D4AF6A]">
-              Integrated Video Architecture · v{docs?.version || '2.9.1'}
+              Integrated Video Architecture · {docs?.version || '2.9.1 + Internal BFF v4'}
             </p>
             <h3 className="font-serif text-3xl font-medium text-[#F5F2EB]">
-              Stateless MovieBox BFF + Failover Mirrors
+              H5 Web BFF + Signed Mobile/TV Internal BFF
             </h3>
             <p className="text-sm leading-relaxed text-[#B8B4AA]">
-              KD Movies includes a native TypeScript port of{' '}
-              <span className="text-[#F5F2EB]">faisaljs/Moviebox-API</span>{' '}
-              mounted at <code className="font-mono text-xs text-[#D4AF6A]">/api/moviebox/*</code>.
-              It runs alongside the <span className="text-[#F5F2EB]">ThugTV</span> and{' '}
-              <span className="text-[#F5F2EB]">VidStuck</span> embed players to provide direct
-              Range-proxied MP4 streams and inline WebVTT subtitles with zero ads.
+              KD Movies fuses both{' '}
+              <span className="text-[#F5F2EB]">faisaljs/Moviebox-API</span> (H5 Web
+              BFF) and{' '}
+              <span className="text-[#F5F2EB]">
+                solo12345689/moviebox-internal-api
+              </span>{' '}
+              (HMAC-MD5 signed Mobile/TV BFF) behind{' '}
+              <code className="font-mono text-xs text-[#D4AF6A]">/api/moviebox/*</code>
+              . Titles missing on H5 mirrors automatically fall over to the 8-node
+              Mobile cluster with multi-language audio dubs, Range-proxied MP4s, and
+              inline WebVTT subtitles.
             </p>
-            <a
-              href="https://github.com/faisaljs/Moviebox-API"
-              target="_blank"
-              rel="noreferrer"
-              className="inline-flex items-center gap-1.5 text-xs font-medium text-[#D4AF6A] hover:underline"
-            >
-              <span>github.com/faisaljs/Moviebox-API</span>
-              <ExternalLink className="h-3.5 w-3.5" />
-            </a>
+            <div className="flex flex-wrap items-center gap-5 pt-1">
+              <a
+                href="https://github.com/faisaljs/Moviebox-API"
+                target="_blank"
+                rel="noreferrer"
+                className="inline-flex items-center gap-1.5 text-xs font-medium text-[#D4AF6A] hover:underline"
+              >
+                <span>Moviebox-API (H5 BFF)</span>
+                <ExternalLink className="h-3.5 w-3.5" />
+              </a>
+              <a
+                href="https://github.com/solo12345689/moviebox-internal-api/blob/main/OFFICIAL_API_DOCUMENTATION.md"
+                target="_blank"
+                rel="noreferrer"
+                className="inline-flex items-center gap-1.5 text-xs font-medium text-[#D4AF6A] hover:underline"
+              >
+                <span>OFFICIAL_API_DOCUMENTATION.md</span>
+                <ExternalLink className="h-3.5 w-3.5" />
+              </a>
+            </div>
           </div>
 
           <div className="space-y-2 border-t border-white/[0.07] pt-4 text-xs text-[#A8A6A0] lg:col-span-5 lg:border-t-0 lg:border-l lg:pt-0 lg:pl-6">
@@ -184,17 +257,47 @@ export function ApiDocsModal({ onClose }: ApiDocsModalProps) {
           </div>
         </section>
 
-        {/* Live 7-Mirror Provider Health */}
-        <section className="rounded-xl border border-white/[0.08] bg-[#0F1114] p-6">
-          <div className="mb-5 flex flex-wrap items-center justify-between gap-4">
+        {/* Internal BFF Cryptographic Signing Protocol */}
+        {docs?.signingSpec && (
+          <section className="rounded-xl border border-white/[0.08] bg-[#0F1114] p-6">
+            <div className="mb-3 flex items-center gap-2 text-xs font-medium tracking-[0.1em] uppercase text-[#D4AF6A]">
+              <KeyRound className="h-3.5 w-3.5" />
+              <span>Internal BFF Request Signing Protocol (`x-tr-signature`)</span>
+            </div>
+            <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
+              <div className="rounded-lg border border-white/[0.06] bg-[#0B0C0E] p-4">
+                <p className="mb-2 text-xs font-medium text-[#F5F2EB]">
+                  Signed Headers
+                </p>
+                <ul className="space-y-1 font-mono text-[11px] text-[#C8C4BA]">
+                  {docs.signingSpec.headers.map((hdr) => (
+                    <li key={hdr}>{hdr}</li>
+                  ))}
+                </ul>
+              </div>
+              <div className="rounded-lg border border-white/[0.06] bg-[#0B0C0E] p-4">
+                <p className="mb-2 text-xs font-medium text-[#F5F2EB]">
+                  Canonical HMAC-MD5 String
+                </p>
+                <code className="block font-mono text-[11px] leading-relaxed text-[#D4AF6A] break-all">
+                  {docs.signingSpec.canonicalFormat}
+                </code>
+              </div>
+            </div>
+          </section>
+        )}
+
+        {/* Live Dual-Cluster Provider Health */}
+        <section className="space-y-6 rounded-xl border border-white/[0.08] bg-[#0F1114] p-6">
+          <div className="flex flex-wrap items-center justify-between gap-4">
             <div>
               <h3 className="font-serif text-2xl font-medium text-[#F5F2EB]">
-                Live Mirror Health ({providers?.healthy ?? 0}/
-                {providers?.provider_count ?? 7} Healthy)
+                Live Cluster Health ({totalHealthy}/{totalCount} Healthy)
               </h3>
               <p className="mt-1 text-xs text-[#8E8C86]">
                 Circuit breaker opens after {providers?.circuit_breaker.threshold ?? 3}{' '}
-                failures for {providers?.circuit_breaker.window_seconds ?? 60}s.
+                failures for {providers?.circuit_breaker.window_seconds ?? 60}s across
+                both H5 Web Mirrors and Mobile Signed Edge Nodes.
               </p>
             </div>
 
@@ -208,7 +311,7 @@ export function ApiDocsModal({ onClose }: ApiDocsModalProps) {
                 <RefreshCw
                   className={`h-3.5 w-3.5 ${probing ? 'animate-spin' : ''}`}
                 />
-                <span>Probe All Mirrors</span>
+                <span>Probe All Nodes</span>
               </button>
 
               <button
@@ -223,49 +326,25 @@ export function ApiDocsModal({ onClose }: ApiDocsModalProps) {
             </div>
           </div>
 
-          <div className="overflow-x-auto">
-            <table className="w-full text-left text-xs">
-              <thead>
-                <tr className="border-b border-white/[0.08] text-[#8E8C86]">
-                  <th className="py-2.5 pr-4 font-medium">Mirror Host</th>
-                  <th className="py-2.5 pr-4 font-medium">State</th>
-                  <th className="py-2.5 pr-4 font-medium">Latency</th>
-                  <th className="py-2.5 pr-4 font-medium">Success / Fail</th>
-                  <th className="py-2.5 font-medium">Last Error</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-white/[0.06] tabular-nums">
-                {(providers?.providers || []).map((prov) => (
-                  <tr key={prov.host}>
-                    <td className="py-2.5 pr-4 font-mono text-[#F5F2EB]">
-                      {prov.host}
-                    </td>
-                    <td className="py-2.5 pr-4">
-                      {prov.alive && !prov.circuit_open ? (
-                        <span className="inline-flex items-center gap-1.5 text-emerald-400">
-                          <CheckCircle2 className="h-3.5 w-3.5" />
-                          Healthy
-                        </span>
-                      ) : (
-                        <span className="inline-flex items-center gap-1.5 text-amber-400">
-                          <AlertCircle className="h-3.5 w-3.5" />
-                          {prov.circuit_open ? 'Circuit Open' : 'Degraded'}
-                        </span>
-                      )}
-                    </td>
-                    <td className="py-2.5 pr-4 font-mono text-[#C8C4BA]">
-                      {prov.avg_latency_ms > 0 ? `${prov.avg_latency_ms} ms` : '—'}
-                    </td>
-                    <td className="py-2.5 pr-4 font-mono text-[#C8C4BA]">
-                      {prov.total_success} / {prov.total_failure}
-                    </td>
-                    <td className="py-2.5 text-[#8E8C86]">
-                      {prov.last_error || '—'}
-                    </td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
+          <div className="space-y-5">
+            <div>
+              <h4 className="mb-2 text-xs font-medium tracking-[0.08em] uppercase text-[#D4AF6A]">
+                Layer 1 · H5 Web BFF Mirrors ({providers?.healthy ?? 0}/
+                {providers?.provider_count ?? 7})
+              </h4>
+              <ProviderTable rows={providers?.providers || []} />
+            </div>
+
+            {providers?.mobile_cluster && (
+              <div>
+                <h4 className="mb-2 text-xs font-medium tracking-[0.08em] uppercase text-[#D4AF6A]">
+                  Layer 2 · Signed Mobile/TV Internal BFF Nodes (
+                  {providers.mobile_cluster.healthy}/
+                  {providers.mobile_cluster.provider_count})
+                </h4>
+                <ProviderTable rows={providers.mobile_cluster.providers} />
+              </div>
+            )}
           </div>
         </section>
 

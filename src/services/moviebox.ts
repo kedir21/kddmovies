@@ -1,12 +1,13 @@
 export interface MovieBoxStreamSource {
   id?: string;
   resolution: string | null;
-  resolutions?: number;
+  resolutions?: number | string;
   format: string;
   url: string;
   size?: number | string;
   duration?: number;
   codec?: string;
+  sourceKind?: 'h5' | 'mobile-resource' | 'mobile-playinfo';
 }
 
 export interface MovieBoxCaption {
@@ -14,7 +15,15 @@ export interface MovieBoxCaption {
   lan: string;
   lanName?: string;
   url: string;
-  size?: number;
+  size?: number | string;
+}
+
+export interface MovieBoxDubVariant {
+  subject_id: string;
+  lan_name: string;
+  lan_code: string;
+  original: boolean;
+  type: number;
 }
 
 export interface MovieBoxCandidate {
@@ -25,6 +34,7 @@ export interface MovieBoxCandidate {
   badge?: string | null;
   rating?: string | number | null;
   release_date?: string | null;
+  backend?: 'h5' | 'mobile';
 }
 
 export interface MovieBoxResolveResponse {
@@ -32,8 +42,10 @@ export interface MovieBoxResolveResponse {
     subject_id: string;
     detail_path: string;
     name: string;
+    backend?: 'h5' | 'mobile';
   };
   candidates: MovieBoxCandidate[];
+  dubs?: MovieBoxDubVariant[];
   se: number;
   ep: number;
   has_resource: boolean;
@@ -60,6 +72,12 @@ export interface MovieBoxProvidersSnapshot {
   healthy: number;
   degraded: number;
   providers: MovieBoxProviderEntry[];
+  mobile_cluster?: {
+    provider_count: number;
+    healthy: number;
+    degraded: number;
+    providers: MovieBoxProviderEntry[];
+  };
   circuit_breaker: {
     threshold: number;
     window_seconds: number;
@@ -70,9 +88,14 @@ export interface MovieBoxDocsSpec {
   name: string;
   version: string;
   sourceRepo: string;
+  officialDocsUrl?: string;
   author: string;
   upstreamBase: string;
   capabilities: string[];
+  signingSpec?: {
+    headers: string[];
+    canonicalFormat: string;
+  };
   endpoints: Array<{
     group: string;
     method: string;
@@ -97,9 +120,11 @@ export async function resolveMovieBoxStream(params: {
     ep: String(params.kind === 'series' ? params.ep : 0),
   });
   if (params.year) qs.set('year', String(params.year));
-  if (params.subjectId && params.detailPath) {
+  if (params.subjectId) {
     qs.set('subjectId', params.subjectId);
-    qs.set('detailPath', params.detailPath);
+    if (params.detailPath) {
+      qs.set('detailPath', params.detailPath);
+    }
   }
 
   const res = await fetch(`/api/moviebox/resolve?${qs.toString()}`);
@@ -118,11 +143,11 @@ export function buildMovieBoxProxyUrl(
   res = 'best'
 ): string {
   const qs = new URLSearchParams({
-    detail_path: detailPath,
     se: String(se),
     ep: String(ep),
     res,
   });
+  if (detailPath) qs.set('detail_path', detailPath);
   return `/api/moviebox/stream/${encodeURIComponent(subjectId)}/proxy?${qs.toString()}`;
 }
 
@@ -134,10 +159,10 @@ export function buildMovieBoxSubtitleUrl(
   ep: number
 ): string {
   const qs = new URLSearchParams({
-    detail_path: detailPath,
     se: String(se),
     ep: String(ep),
   });
+  if (detailPath) qs.set('detail_path', detailPath);
   return `/api/moviebox/stream/${encodeURIComponent(
     subjectId
   )}/subtitles/${encodeURIComponent(lang)}?${qs.toString()}`;

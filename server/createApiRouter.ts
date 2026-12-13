@@ -4,6 +4,7 @@ import {
   bffRequest,
   getHealthSnapshot,
   getHomeOperatingList,
+  getMobileSubjectDetails,
   getProvidersSnapshot,
   handleStreamProxy,
   isAllowedExternalMediaUrl,
@@ -12,7 +13,9 @@ import {
   resetAllProviders,
   resolveCaptions,
   resolveStream,
+  searchMobileMovieBox,
   searchMovieBox,
+  sortMp4Streams,
   srtToVtt,
 } from './moviebox';
 
@@ -466,11 +469,48 @@ export function createApiRouter(): Router {
         return;
       }
       const page = parseBoundedInt(req.query.page, 1, 1, 50);
-      const data = await searchMovieBox(q, page, 20);
-      res.json(data);
+      const [h5Res, mobileRes] = await Promise.allSettled([
+        searchMovieBox(q, page, 20),
+        searchMobileMovieBox(q, page, 20),
+      ]);
+
+      const h5Items = h5Res.status === 'fulfilled' ? h5Res.value.items : [];
+      const mobItems = mobileRes.status === 'fulfilled' ? mobileRes.value.items : [];
+      if (h5Items.length === 0 && mobItems.length === 0) {
+        res.json({ query: q, host: 'dual-layer', page, total: 0, items: [] });
+        return;
+      }
+
+      const ranked = rankMovieBoxCandidates([...h5Items, ...mobItems], q);
+      res.json({
+        query: q,
+        host: h5Res.status === 'fulfilled' ? h5Res.value.host : 'api6.aoneroom.com',
+        page,
+        total: Math.max(
+          h5Res.status === 'fulfilled' ? h5Res.value.total : 0,
+          mobItems.length
+        ),
+        items: ranked,
+      });
     } catch (err) {
       const status = (err as { status?: number }).status || 502;
       res.status(status).json({ error: 'Failed to search MovieBox.' });
+    }
+  });
+
+  router.get('/moviebox/mobile/search', async (req: Request, res: Response) => {
+    try {
+      const q = typeof req.query.q === 'string' ? req.query.q.trim() : '';
+      if (!q || q.length > 100) {
+        res.status(400).json({ error: 'Invalid search query.' });
+        return;
+      }
+      const page = parseBoundedInt(req.query.page, 1, 1, 50);
+      const data = await searchMobileMovieBox(q, page, 20);
+      res.json(data);
+    } catch (err) {
+      const status = (err as { status?: number }).status || 502;
+      res.status(status).json({ error: 'Failed to search Mobile BFF.' });
     }
   });
 
@@ -521,7 +561,27 @@ export function createApiRouter(): Router {
     }
   });
 
-  // Smart TMDB -> MovieBox auto-resolver (or explicit subjectId + detailPath)
+  router.get('/moviebox/dubs/:subjectId', async (req: Request, res: Response) => {
+    try {
+      const subjectId = req.params.subjectId;
+      if (!isSafeToken(subjectId, 64)) {
+        res.status(400).json({ error: 'Invalid subjectId.' });
+        return;
+      }
+      const details = await getMobileSubjectDetails(subjectId);
+      res.json({
+        subject_id: subjectId,
+        title: details.title,
+        dubs: details.dubs,
+        resource_detectors: details.resourceDetectors,
+      });
+    } catch (err) {
+      const status = (err as { status?: number }).status || 502;
+      res.status(status).json({ error: 'Failed to load MovieBox audio dubs.' });
+    }
+  });
+
+  // Smart TMDB -> MovieBox Dual-Layer auto-resolver (H5 + Mobile Signed BFF)
   router.get('/moviebox/resolve', async (req: Request, res: Response) => {
     try {
       const title =
@@ -543,21 +603,32 @@ export function createApiRouter(): Router {
       let chosenSlug = '';
       let chosenName = title;
 
-      if (explicitSid && explicitSlug) {
-        if (!isSafeToken(explicitSid, 64) || !isSafeToken(explicitSlug, 180)) {
-          res.status(400).json({ error: 'Invalid subjectId or detailPath.' });
+      if (explicitSid) {
+        if (!isSafeToken(explicitSid, 64)) {
+          res.status(400).json({ error: 'Invalid subjectId.' });
+          return;
+        }
+        if (explicitSlug && !isSafeToken(explicitSlug, 180)) {
+          res.status(400).json({ error: 'Invalid detailPath.' });
           return;
         }
         chosenSubjectId = explicitSid;
-        chosenSlug = explicitSlug;
+        chosenSlug = explicitSlug || explicitSid;
       } else {
         if (!title || title.length > 120) {
           res.status(400).json({ error: 'Title is required to resolve stream.' });
           return;
         }
-        const searchRes = await searchMovieBox(title, 1, 12);
+        const [h5Res, mobileRes] = await Promise.allSettled([
+          searchMovieBox(title, 1, 12),
+          searchMobileMovieBox(title, 1, 12),
+        ]);
+        const combined = [
+          ...(h5Res.status === 'fulfilled' ? h5Res.value.items : []),
+          ...(mobileRes.status === 'fulfilled' ? mobileRes.value.items : []),
+        ];
         candidates = rankMovieBoxCandidates(
-          searchRes.items,
+          combined,
           title,
           year || undefined,
           kind
@@ -570,39 +641,52 @@ export function createApiRouter(): Router {
           return;
         }
         chosenSubjectId = candidates[0].subject_id;
-        chosenSlug = candidates[0].slug;
+        chosenSlug = candidates[0].slug || candidates[0].subject_id;
         chosenName = candidates[0].name;
       }
 
-      const stream = await resolveStream(chosenSubjectId, chosenSlug, se, ep);
+      const [stream, subjectDetails] = await Promise.all([
+        resolveStream(chosenSubjectId, chosenSlug, se, ep),
+        getMobileSubjectDetails(chosenSubjectId).catch(() => ({
+          title: chosenName,
+          dubs: [],
+          resourceDetectors: [],
+        })),
+      ]);
+
       const resolvedSe = stream.resolved_se;
       const resolvedEp = stream.resolved_ep;
       const captions = stream.data.hasResource
-        ? await resolveCaptions(chosenSubjectId, chosenSlug, resolvedSe, resolvedEp).catch(
-            () => []
-          )
+        ? await resolveCaptions(
+            chosenSubjectId,
+            chosenSlug,
+            resolvedSe,
+            resolvedEp
+          ).catch(() => [])
         : [];
 
-      const sources = (stream.data.streams || [])
-        .map((s) => ({
-          id: s.id,
-          resolution: s.resolutions ? `${s.resolutions}p` : null,
-          resolutions: s.resolutions,
-          format: s.format || 'MP4',
-          url: s.url || '',
-          size: s.size,
-          duration: s.duration,
-          codec: s.codecName,
-        }))
-        .sort((a, b) => (Number(b.resolutions) || 0) - (Number(a.resolutions) || 0));
+      const rawSources = (stream.data.streams || []).map((s) => ({
+        id: s.id,
+        resolution: s.resolutions ? `${String(s.resolutions).replace(/p$/i, '')}p` : null,
+        resolutions: s.resolutions,
+        format: s.format || 'MP4',
+        url: s.url || '',
+        size: s.size,
+        duration: s.duration,
+        codec: s.codecName || 'h264',
+        sourceKind: s.sourceKind,
+      }));
+      const sources = sortMp4Streams(rawSources);
 
       res.json({
         matched: {
           subject_id: chosenSubjectId,
           detail_path: chosenSlug,
-          name: chosenName,
+          name: chosenName || subjectDetails.title || title,
+          backend: stream.backend,
         },
         candidates: candidates.slice(0, 8),
+        dubs: subjectDetails.dubs,
         se: resolvedSe,
         ep: resolvedEp,
         has_resource: Boolean(stream.data.hasResource),
@@ -622,10 +706,11 @@ export function createApiRouter(): Router {
   router.get('/moviebox/stream/:subjectId', async (req: Request, res: Response) => {
     try {
       const subjectId = req.params.subjectId;
-      const detailPath =
+      const rawDetail =
         typeof req.query.detail_path === 'string'
           ? req.query.detail_path.trim()
           : '';
+      const detailPath = rawDetail || subjectId;
       if (!isSafeToken(subjectId, 64) || !isSafeToken(detailPath, 180)) {
         res.status(400).json({ error: 'Invalid subjectId or detail_path.' });
         return;
@@ -638,20 +723,24 @@ export function createApiRouter(): Router {
 
       res.json({
         subject_id: subjectId,
+        backend: stream.backend,
         se: stream.resolved_se,
         ep: stream.resolved_ep,
         requested_se: se,
         requested_ep: ep,
         fell_back_to_movie: stream.resolved_se !== se || stream.resolved_ep !== ep,
         has_resource: Boolean(data.hasResource),
-        sources: (data.streams || []).map((s) => ({
-          resolution: s.resolutions ? `${s.resolutions}p` : null,
-          format: s.format,
-          url: s.url,
-          size: s.size,
-          duration: s.duration,
-          codec: s.codecName,
-        })),
+        sources: sortMp4Streams(
+          (data.streams || []).map((s) => ({
+            resolution: s.resolutions ? `${String(s.resolutions).replace(/p$/i, '')}p` : null,
+            resolutions: s.resolutions,
+            format: s.format,
+            url: s.url,
+            size: s.size,
+            duration: s.duration,
+            codec: s.codecName,
+          }))
+        ),
         hls: data.hls || [],
         dash: data.dash || [],
         free_episodes: data.freeNum,
@@ -668,10 +757,11 @@ export function createApiRouter(): Router {
     async (req: Request, res: Response) => {
       try {
         const subjectId = req.params.subjectId;
-        const detailPath =
+        const rawDetail =
           typeof req.query.detail_path === 'string'
             ? req.query.detail_path.trim()
             : '';
+        const detailPath = rawDetail || subjectId;
         if (!isSafeToken(subjectId, 64) || !isSafeToken(detailPath, 180)) {
           res.status(400).json({ error: 'Invalid subjectId or detail_path.' });
           return;
@@ -698,10 +788,11 @@ export function createApiRouter(): Router {
     async (req: Request, res: Response) => {
       try {
         const subjectId = req.params.subjectId;
-        const detailPath =
+        const rawDetail =
           typeof req.query.detail_path === 'string'
             ? req.query.detail_path.trim()
             : '';
+        const detailPath = rawDetail || subjectId;
         if (!isSafeToken(subjectId, 64) || !isSafeToken(detailPath, 180)) {
           res.status(400).json({ error: 'Invalid subjectId or detail_path.' });
           return;
@@ -736,10 +827,11 @@ export function createApiRouter(): Router {
       try {
         const subjectId = req.params.subjectId;
         const lang = req.params.lang;
-        const detailPath =
+        const rawDetail =
           typeof req.query.detail_path === 'string'
             ? req.query.detail_path.trim()
             : '';
+        const detailPath = rawDetail || subjectId;
 
         if (
           !isSafeToken(subjectId, 64) ||

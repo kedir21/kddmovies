@@ -1,7 +1,8 @@
+import crypto from 'crypto';
 import type { Request, Response } from 'express';
 import { Readable } from 'stream';
 
-export const MOVIEBOX_API_VERSION = '2.9.1';
+export const MOVIEBOX_API_VERSION = '2.9.1 + Internal BFF v4';
 const API_BASE = 'https://h5-api.aoneroom.com/wefeed-h5api-bff';
 const DEFAULT_HOST = process.env.MOVIEBOX_HOST?.trim() || 'moviebox.ph';
 const KNOWN_HOSTS = (
@@ -12,11 +13,30 @@ const KNOWN_HOSTS = (
   .map((h) => h.trim())
   .filter(Boolean);
 
+// Mobile/TV Internal BFF edge cluster from OFFICIAL_API_DOCUMENTATION.md
+const MOBILE_HOST_POOL = (
+  process.env.MOVIEBOX_MOBILE_HOSTS?.trim() ||
+  'https://apig.inmoviebox.com,https://api6.aoneroom.com,https://api5.aoneroom.com,https://api4.aoneroom.com,https://api4sg.aoneroom.com,https://api3.aoneroom.com,https://api6sg.aoneroom.com,https://api.inmoviebox.com'
+)
+  .split(',')
+  .map((u) => u.trim().replace(/\/+$/, ''))
+  .filter(Boolean);
+
+const GATEWAY_SECRET_ONLINE =
+  process.env.MOVIEBOX_GATEWAY_SECRET?.trim() ||
+  '76iRl07s0xSN9jqmEWAt79EBJZulIQIsV64FZr2O';
+const STOCK_CERT_SHA256 =
+  '03d4b741632d136bc23e2de4c6adcdb7712f1980b619c183221801730bbd0410';
+const BUILD_TAG_SALT = 'oneroom';
+const GATEWAY_APP_ID = '4U01pxRu278GqCZKY9';
+const SIGNATURE_BODY_MAX_BYTES = 102_400;
+
 const REQUEST_TIMEOUT_MS = Number(process.env.REQUEST_TIMEOUT_MS) || 20000;
 const PROBE_TIMEOUT_MS = 8000;
 const DOMAIN_TTL_MS = 300_000;
 const STREAM_CACHE_TTL_MS = 30_000;
 const HOME_CACHE_TTL_MS = 300_000;
+const DETAIL_CACHE_TTL_MS = 300_000;
 const CIRCUIT_BREAKER_THRESHOLD = 3;
 const CIRCUIT_BREAKER_SECONDS = 60;
 
@@ -65,12 +85,14 @@ export interface ProviderStatus {
 export interface MovieBoxStreamSource {
   id?: string;
   resolution: string | null;
-  resolutions?: number;
+  resolutions?: number | string;
   format: string;
   url: string;
   size?: number | string;
   duration?: number;
   codec?: string;
+  sourceKind?: 'h5' | 'mobile-resource' | 'mobile-playinfo';
+  signCookie?: string;
 }
 
 export interface MovieBoxCaption {
@@ -78,7 +100,15 @@ export interface MovieBoxCaption {
   lan: string;
   lanName?: string;
   url: string;
-  size?: number;
+  size?: number | string;
+}
+
+export interface MovieBoxDubVariant {
+  subject_id: string;
+  lan_name: string;
+  lan_code: string;
+  original: boolean;
+  type: number;
 }
 
 export interface MovieBoxSubjectItem {
@@ -90,6 +120,7 @@ export interface MovieBoxSubjectItem {
   rating?: string | number | null;
   release_date?: string | null;
   subject_type?: number | null;
+  backend?: 'h5' | 'mobile';
 }
 
 interface ResolvedStreamInternal {
@@ -99,56 +130,85 @@ interface ResolvedStreamInternal {
   ep: number;
   resolved_se: number;
   resolved_ep: number;
+  backend: 'h5' | 'mobile';
+  signCookie?: string;
+  primaryStreamId?: string;
   data: {
     hasResource?: boolean;
     streams?: Array<{
       id?: string;
-      resolutions?: number;
+      resolutions?: number | string;
       format?: string;
       url?: string;
       size?: number | string;
       duration?: number;
       codecName?: string;
+      sourceKind?: 'h5' | 'mobile-resource' | 'mobile-playinfo';
+      signCookie?: string;
     }>;
     hls?: unknown[];
-    dash?: Array<{ id?: string; format?: string; url?: string }>;
+    dash?: Array<{
+      id?: string;
+      format?: string;
+      url?: string;
+      resolutions?: string;
+      codecName?: string;
+      signCookie?: string;
+    }>;
     freeNum?: number;
     limited?: boolean;
   };
 }
 
-const providerState = new Map<string, ProviderStatus>(
-  KNOWN_HOSTS.map((host) => [
-    host,
-    {
+function createProviderMap(hosts: string[]): Map<string, ProviderStatus> {
+  return new Map<string, ProviderStatus>(
+    hosts.map((host) => [
       host,
-      alive: true,
-      consecutiveFailures: 0,
-      totalSuccess: 0,
-      totalFailure: 0,
-      lastSuccess: 0,
-      lastFailure: 0,
-      lastError: null,
-      avgLatencyMs: 0,
-      circuitOpenUntil: 0,
-    },
-  ])
-);
+      {
+        host,
+        alive: true,
+        consecutiveFailures: 0,
+        totalSuccess: 0,
+        totalFailure: 0,
+        lastSuccess: 0,
+        lastFailure: 0,
+        lastError: null,
+        avgLatencyMs: 0,
+        circuitOpenUntil: 0,
+      },
+    ])
+  );
+}
+
+const providerState = createProviderMap(KNOWN_HOSTS);
+const mobileProviderState = createProviderMap(MOBILE_HOST_POOL);
 
 const bearerTokens = new Map<string, { token: string; fetchedAt: number }>();
 const tokenInflight = new Map<string, Promise<string>>();
+
+let mobileTokenCache: { token: string; userId: string; fetchedAt: number } | null = null;
+let mobileTokenInflight: Promise<string> | null = null;
+
 const homeCache = new Map<string, { ops: unknown[]; expiresAt: number }>();
 const streamCache = new Map<
   string,
   { result: ResolvedStreamInternal; expiresAt: number }
+>();
+const detailCache = new Map<
+  string,
+  { dubs: MovieBoxDubVariant[]; title: string; expiresAt: number }
 >();
 let domainCache: { value: string; expiresAt: number } = {
   value: '',
   expiresAt: 0,
 };
 
-function markSuccess(host: string, elapsedMs: number) {
-  const st = providerState.get(host);
+function markMapSuccess(
+  stateMap: Map<string, ProviderStatus>,
+  host: string,
+  elapsedMs: number
+) {
+  const st = stateMap.get(host);
   if (!st) return;
   st.avgLatencyMs =
     st.avgLatencyMs > 0
@@ -162,8 +222,12 @@ function markSuccess(host: string, elapsedMs: number) {
   st.lastError = null;
 }
 
-function markFailure(host: string, error: string) {
-  const st = providerState.get(host);
+function markMapFailure(
+  stateMap: Map<string, ProviderStatus>,
+  host: string,
+  error: string
+) {
+  const st = stateMap.get(host);
   if (!st) return;
   st.consecutiveFailures += 1;
   st.lastFailure = Date.now();
@@ -175,15 +239,19 @@ function markFailure(host: string, error: string) {
   }
 }
 
-function orderedCandidates(preferred?: string, strict = false): string[] {
+function orderedMapCandidates(
+  stateMap: Map<string, ProviderStatus>,
+  preferred?: string,
+  strict = false
+): string[] {
   const now = Date.now();
-  if (strict && preferred && providerState.has(preferred)) {
+  if (strict && preferred && stateMap.has(preferred)) {
     return [preferred];
   }
 
   const ordered: string[] = [];
   const eligible = new Set<string>();
-  for (const [host, st] of providerState.entries()) {
+  for (const [host, st] of stateMap.entries()) {
     if (st.circuitOpenUntil <= now) {
       eligible.add(host);
     }
@@ -193,18 +261,18 @@ function orderedCandidates(preferred?: string, strict = false): string[] {
     ordered.push(preferred);
   }
 
-  const healthy = Array.from(providerState.values())
+  const healthy = Array.from(stateMap.values())
     .filter((st) => !ordered.includes(st.host) && eligible.has(st.host) && st.alive)
     .sort((a, b) => (a.avgLatencyMs || 9999) - (b.avgLatencyMs || 9999));
   ordered.push(...healthy.map((s) => s.host));
 
-  const rest = Array.from(providerState.values())
+  const rest = Array.from(stateMap.values())
     .filter((st) => !ordered.includes(st.host) && eligible.has(st.host))
     .sort((a, b) => (a.avgLatencyMs || 9999) - (b.avgLatencyMs || 9999));
   ordered.push(...rest.map((s) => s.host));
 
-  if (ordered.length === 0 && providerState.size > 0) {
-    const fallback = Array.from(providerState.values()).sort(
+  if (ordered.length === 0 && stateMap.size > 0) {
+    const fallback = Array.from(stateMap.values()).sort(
       (a, b) =>
         a.circuitOpenUntil - b.circuitOpenUntil ||
         (a.avgLatencyMs || 9999) - (b.avgLatencyMs || 9999)
@@ -215,6 +283,9 @@ function orderedCandidates(preferred?: string, strict = false): string[] {
   return ordered;
 }
 
+// =============================================================================
+// Layer 1: H5 Web BFF (`h5-api.aoneroom.com/wefeed-h5api-bff`)
+// =============================================================================
 function addHostParam(path: string, host: string): string {
   const qIndex = path.indexOf('?');
   if (qIndex === -1) {
@@ -360,9 +431,9 @@ export async function bffRequest(
   preferredHost?: string,
   strictHost = false
 ): Promise<Record<string, unknown>> {
-  const candidates = orderedCandidates(preferredHost, strictHost);
+  const candidates = orderedMapCandidates(providerState, preferredHost, strictHost);
   if (candidates.length === 0) {
-    const err = new Error('No MovieBox providers available') as Error & {
+    const err = new Error('No MovieBox H5 providers available') as Error & {
       status?: number;
     };
     err.status = 503;
@@ -373,11 +444,11 @@ export async function bffRequest(
   for (const host of candidates) {
     try {
       const { data, elapsedMs } = await attemptBff(host, path, method, payload);
-      markSuccess(host, elapsedMs);
+      markMapSuccess(providerState, host, elapsedMs);
       return data;
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
-      markFailure(host, message);
+      markMapFailure(providerState, host, message);
       lastError = `${host}: ${message}`;
       if (strictHost && host === preferredHost) break;
     }
@@ -390,6 +461,317 @@ export async function bffRequest(
   throw err;
 }
 
+// =============================================================================
+// Layer 2: Mobile / TV Internal Signed BFF (`wefeed-mobile-bff` / `x-tr-signature`)
+// =============================================================================
+function md5Hex(input: string | Buffer): string {
+  return crypto.createHash('md5').update(input).digest('hex');
+}
+
+export function generateTrSignature(
+  method: string,
+  fullUrl: string,
+  bodyStr = '',
+  timestampMs = Date.now()
+): string {
+  const parsed = new URL(fullUrl);
+  const queryEntries = Array.from(parsed.searchParams.entries()).sort((a, b) =>
+    a[0].localeCompare(b[0])
+  );
+  const resource =
+    queryEntries.length > 0
+      ? `${parsed.pathname}?${queryEntries.map(([k, v]) => `${k}=${v}`).join('&')}`
+      : parsed.pathname;
+
+  const bodyBuf = Buffer.from(bodyStr || '', 'utf8');
+  const bodyMd5 =
+    bodyBuf.length > 0
+      ? md5Hex(bodyBuf.subarray(0, SIGNATURE_BODY_MAX_BYTES))
+      : '';
+  const contentLen = bodyBuf.length > 0 ? String(bodyBuf.length) : '';
+
+  const canonical = [
+    method.toUpperCase(),
+    'application/json',
+    'application/json;charset=UTF-8',
+    contentLen,
+    String(timestampMs),
+    bodyMd5,
+    resource,
+  ].join('\n');
+
+  const key = Buffer.from(GATEWAY_SECRET_ONLINE, 'base64');
+  const sigB64 = crypto
+    .createHmac('md5', key)
+    .update(canonical, 'utf8')
+    .digest('base64');
+  return `${timestampMs}|2|${sigB64}`;
+}
+
+function buildMobileHeaders(
+  baseUrl: string,
+  method: string,
+  fullUrl: string,
+  bodyStr = '',
+  timestampMs = Date.now(),
+  extraHeaders?: Record<string, string>
+): Record<string, string> {
+  const reversedTs = String(timestampMs).split('').reverse().join('');
+  const clientToken = `${timestampMs},${md5Hex(reversedTs)}`;
+  const randPart = Math.floor(Math.random() * 1000);
+  const stamp = `${Math.floor(timestampMs / 1000)}${String(
+    timestampMs % 1000
+  ).padStart(3, '0')}000${randPart}`;
+  const buildTag = `${stamp}.${md5Hex(
+    `${STOCK_CERT_SHA256}${BUILD_TAG_SALT}${stamp}`
+  )}`;
+
+  const clientInfo = {
+    package_name: 'com.community.oneroom',
+    version_name: '4.0.01.0813.03',
+    version_code: 50020121,
+    os: 'android',
+    os_version: '13',
+    install_ch: 'ps',
+    device_id: crypto.randomBytes(16).toString('hex'),
+    install_store: 'ps',
+    gaid: crypto.randomUUID(),
+    brand: 'Redmi',
+    model: '23078RKD5C',
+    system_language: 'en',
+    net: 'NETWORK_WIFI',
+    region: 'US',
+    timezone: 'America/New_York',
+    sp_code: '90101',
+    'X-Play-Mode': '2',
+    'X-Client-Build': buildTag,
+  };
+
+  const headers: Record<string, string> = {
+    'User-Agent':
+      'com.community.oneroom/50020121 (Linux; U; Android 13; en_US; 23078RKD5C; Build/TQ2A.230405.003; Cronet/135.0.7012.3)',
+    Accept: 'application/json',
+    'Content-Type': 'application/json;charset=UTF-8',
+    'X-M-Version': '4.0.01.0813.03',
+    Referer: `${baseUrl}/`,
+    'X-Sign-Version': '2.0',
+    'X-Client-Token': clientToken,
+    'X-Client-Build': buildTag,
+    'X-Client-Info': JSON.stringify(clientInfo),
+    'X-Client-Status': '0',
+    'X-Play-Mode': '2',
+    appid: GATEWAY_APP_ID,
+    region: 'IN',
+    lang: 'en',
+    os: 'android',
+    'X-Timestamp': String(timestampMs),
+    'x-tr-signature': generateTrSignature(method, fullUrl, bodyStr, timestampMs),
+  };
+
+  if (mobileTokenCache?.token) {
+    headers.Authorization = `Bearer ${mobileTokenCache.token}`;
+  }
+  if (extraHeaders) {
+    Object.assign(headers, extraHeaders);
+  }
+  return headers;
+}
+
+function captureMobileXUser(resp: globalThis.Response) {
+  const xUser = resp.headers.get('x-user');
+  if (!xUser) return;
+  try {
+    const parsed = JSON.parse(xUser) as { token?: string; userId?: string };
+    if (parsed.token) {
+      mobileTokenCache = {
+        token: parsed.token,
+        userId: String(parsed.userId || ''),
+        fetchedAt: Date.now(),
+      };
+    }
+  } catch {
+    // Ignore malformed x-user
+  }
+}
+
+async function visitorLoginMobile(): Promise<string> {
+  if (mobileTokenInflight) return mobileTokenInflight;
+
+  const task = (async () => {
+    const candidates = orderedMapCandidates(mobileProviderState);
+    for (const base of candidates) {
+      try {
+        const parsedBase = new URL(base);
+        const fullUrl = `${base}/wefeed-mobile-bff/user-api/visitor-login?host=${encodeURIComponent(
+          parsedBase.hostname
+        )}`;
+        const bodyStr = '{}';
+        const start = Date.now();
+        const resp = await fetch(fullUrl, {
+          method: 'POST',
+          headers: buildMobileHeaders(base, 'POST', fullUrl, bodyStr),
+          body: bodyStr,
+          signal: AbortSignal.timeout(PROBE_TIMEOUT_MS),
+        });
+        captureMobileXUser(resp);
+        if (!resp.ok) {
+          markMapFailure(mobileProviderState, base, `HTTP ${resp.status}`);
+          continue;
+        }
+        const json = (await resp.json()) as {
+          code?: number;
+          data?: { token?: string; userId?: string };
+        };
+        if (json.data?.token) {
+          mobileTokenCache = {
+            token: json.data.token,
+            userId: String(json.data.userId || ''),
+            fetchedAt: Date.now(),
+          };
+          markMapSuccess(mobileProviderState, base, Date.now() - start);
+          return json.data.token;
+        }
+      } catch (err) {
+        markMapFailure(
+          mobileProviderState,
+          base,
+          err instanceof Error ? err.message : String(err)
+        );
+      }
+    }
+    return '';
+  })().finally(() => {
+    mobileTokenInflight = null;
+  });
+
+  mobileTokenInflight = task;
+  return task;
+}
+
+async function ensureMobileToken(): Promise<string> {
+  if (
+    mobileTokenCache?.token &&
+    Date.now() - mobileTokenCache.fetchedAt < 3600_000
+  ) {
+    return mobileTokenCache.token;
+  }
+  return visitorLoginMobile();
+}
+
+export async function mobileBffRequest(
+  endpoint: string,
+  method: 'GET' | 'POST' = 'GET',
+  params: Record<string, string | number> = {},
+  payload?: Record<string, unknown>,
+  extraHeaders?: Record<string, string>,
+  retriedAuth = false
+): Promise<Record<string, unknown>> {
+  await ensureMobileToken();
+  const candidates = orderedMapCandidates(mobileProviderState);
+  if (candidates.length === 0) {
+    const err = new Error('No Mobile BFF nodes available') as Error & {
+      status?: number;
+    };
+    err.status = 503;
+    throw err;
+  }
+
+  const bodyStr =
+    method === 'POST' && payload ? JSON.stringify(payload) : '';
+  let lastError = 'unknown';
+
+  for (const base of candidates) {
+    try {
+      const parsedBase = new URL(base);
+      const q = new URLSearchParams();
+      for (const [k, v] of Object.entries(params)) {
+        q.set(k, String(v));
+      }
+      if (!q.has('host')) {
+        q.set('host', parsedBase.hostname);
+      }
+      const fullUrl = `${base}${endpoint}?${q.toString()}`;
+      const start = Date.now();
+      let resp = await fetch(fullUrl, {
+        method,
+        headers: buildMobileHeaders(
+          base,
+          method,
+          fullUrl,
+          bodyStr,
+          Date.now(),
+          extraHeaders
+        ),
+        body: method === 'POST' ? bodyStr : undefined,
+        signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+      });
+
+      captureMobileXUser(resp);
+
+      // Smart path healing on 404
+      if (resp.status === 404) {
+        const healedEndpoint = endpoint.startsWith('/wefeed-mobile-bff')
+          ? endpoint.replace('/wefeed-mobile-bff', '')
+          : `/wefeed-mobile-bff${endpoint}`;
+        const healedUrl = `${base}${healedEndpoint}?${q.toString()}`;
+        resp = await fetch(healedUrl, {
+          method,
+          headers: buildMobileHeaders(
+            base,
+            method,
+            healedUrl,
+            bodyStr,
+            Date.now(),
+            extraHeaders
+          ),
+          body: method === 'POST' ? bodyStr : undefined,
+          signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+        });
+        captureMobileXUser(resp);
+      }
+
+      if ((resp.status === 401 || resp.status === 403) && !retriedAuth) {
+        mobileTokenCache = null;
+        const fresh = await visitorLoginMobile();
+        if (fresh) {
+          return mobileBffRequest(
+            endpoint,
+            method,
+            params,
+            payload,
+            extraHeaders,
+            true
+          );
+        }
+      }
+
+      if (!resp.ok) {
+        const msg = `HTTP ${resp.status}`;
+        markMapFailure(mobileProviderState, base, msg);
+        lastError = `${base}: ${msg}`;
+        continue;
+      }
+
+      const json = (await resp.json()) as Record<string, unknown>;
+      markMapSuccess(mobileProviderState, base, Date.now() - start);
+      return json;
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      markMapFailure(mobileProviderState, base, msg);
+      lastError = `${base}: ${msg}`;
+    }
+  }
+
+  const err = new Error(
+    `All ${candidates.length} Mobile BFF nodes failed. Last: ${lastError}`
+  ) as Error & { status?: number };
+  err.status = 502;
+  throw err;
+}
+
+// =============================================================================
+// Home, Player Domain, Dual-Layer Stream & Caption Resolution
+// =============================================================================
 export async function getHomeOperatingList(host = DEFAULT_HOST): Promise<unknown[]> {
   const now = Date.now();
   const cached = homeCache.get(host);
@@ -418,7 +800,8 @@ export async function getPlayerDomain(forceRefresh = false): Promise<string> {
   }
 
   const data = await bffRequest('/media-player/get-domain');
-  const rawDomain = typeof data.data === 'string' && data.data ? data.data : 'https://netfilm.world';
+  const rawDomain =
+    typeof data.data === 'string' && data.data ? data.data : 'https://netfilm.world';
   const domain = rawDomain.replace(/\/+$/, '');
   domainCache = { value: domain, expiresAt: now + DOMAIN_TTL_MS };
   return domain;
@@ -436,7 +819,7 @@ function buildPlayerReferer(
   )}&type=/movie/detail&detailSe=${se}&detailEp=${ep}&lang=en`;
 }
 
-async function playAttempt(
+async function playAttemptH5(
   domain: string,
   subjectId: string,
   detailPath: string,
@@ -472,6 +855,10 @@ async function playAttempt(
 
   captureRotatedToken(DEFAULT_HOST, resp);
   const json = (await resp.json()) as { data?: ResolvedStreamInternal['data'] };
+  const data = json.data || {};
+  if (Array.isArray(data.streams)) {
+    data.streams = data.streams.map((s) => ({ ...s, sourceKind: 'h5' as const }));
+  }
   return {
     domain,
     referer,
@@ -479,11 +866,12 @@ async function playAttempt(
     ep,
     resolved_se: se,
     resolved_ep: ep,
-    data: json.data || {},
+    backend: 'h5',
+    data,
   };
 }
 
-async function resolveStreamUncached(
+async function resolveStreamH5(
   subjectId: string,
   detailPath: string,
   se: number,
@@ -494,12 +882,12 @@ async function resolveStreamUncached(
   for (let attempt = 0; attempt < 2; attempt++) {
     try {
       const domain = await getPlayerDomain(attempt > 0);
-      const result = await playAttempt(domain, subjectId, detailPath, se, ep);
+      const result = await playAttemptH5(domain, subjectId, detailPath, se, ep);
       const has = Boolean(result.data?.hasResource);
 
       if (!has && se === 0 && ep === 0) {
         try {
-          const series = await playAttempt(domain, subjectId, detailPath, 1, 1);
+          const series = await playAttemptH5(domain, subjectId, detailPath, 1, 1);
           if (series.data?.hasResource) {
             series.resolved_se = 1;
             series.resolved_ep = 1;
@@ -512,7 +900,7 @@ async function resolveStreamUncached(
 
       if (!has && (se !== 0 || ep !== 0)) {
         try {
-          const movie = await playAttempt(domain, subjectId, detailPath, 0, 0);
+          const movie = await playAttemptH5(domain, subjectId, detailPath, 0, 0);
           if (movie.data?.hasResource) {
             movie.resolved_se = 0;
             movie.resolved_ep = 0;
@@ -530,20 +918,173 @@ async function resolveStreamUncached(
     }
   }
 
-  const err = new Error(`Stream resolution failed: ${lastError}`) as Error & {
+  const err = new Error(`H5 stream resolution failed: ${lastError}`) as Error & {
     status?: number;
   };
   err.status = 502;
   throw err;
 }
 
+export async function resolveMobileStream(
+  subjectId: string,
+  se: number,
+  ep: number
+): Promise<ResolvedStreamInternal> {
+  const attemptForEpisode = async (targetSe: number, targetEp: number) => {
+    const resParams: Record<string, string | number> = {
+      subjectId,
+      page: 1,
+      perPage: 20,
+      all: 0,
+      startPosition: 1,
+      endPosition: 1,
+      pagerMode: 2,
+      resolution: 0,
+      isVip: 'true',
+    };
+    if (targetSe > 0 || targetEp > 0) {
+      resParams.se = targetSe;
+      resParams.epFrom = targetEp;
+      resParams.epTo = targetEp;
+    }
+
+    const playParams: Record<string, string | number> = { subjectId };
+    if (targetSe > 0) playParams.se = targetSe;
+    if (targetEp > 0) playParams.ep = targetEp;
+
+    const [resourceRes, playV2Res] = await Promise.allSettled([
+      mobileBffRequest(
+        '/wefeed-mobile-bff/subject-api/resource/v2',
+        'GET',
+        resParams
+      ),
+      mobileBffRequest(
+        '/wefeed-mobile-bff/subject-api/play-info/v2',
+        'GET',
+        playParams,
+        undefined,
+        {
+          'User-Agent': 'MovieBox/4.0.02 (Android 14; Pixel 6)',
+          'X-M-Version': '4.0.02',
+        }
+      ),
+    ]);
+
+    const streams: NonNullable<ResolvedStreamInternal['data']['streams']> = [];
+    const dash: NonNullable<ResolvedStreamInternal['data']['dash']> = [];
+    const hls: unknown[] = [];
+    let primaryStreamId: string | undefined;
+    let signCookie: string | undefined;
+
+    if (resourceRes.status === 'fulfilled') {
+      const list =
+        ((resourceRes.value.data as { list?: Array<Record<string, unknown>> })
+          ?.list || []) as Array<Record<string, unknown>>;
+      for (const item of list) {
+        const url = String(item.resourceLink || '').trim();
+        if (!url) continue;
+        const resVal = Number(item.resolution) || 0;
+        const codec = String(item.codecName || 'h264');
+        streams.push({
+          id: String(item.resourceId || ''),
+          resolutions: resVal || undefined,
+          format: 'MP4',
+          url,
+          size: (item.size as string | number | undefined) || undefined,
+          duration: Number(item.duration) || undefined,
+          codecName: codec,
+          sourceKind: 'mobile-resource',
+        });
+      }
+    }
+
+    if (playV2Res.status === 'fulfilled') {
+      const pData = (playV2Res.value.data as Record<string, unknown>) || {};
+      const pStreams =
+        (pData.streams as Array<Record<string, unknown>> | undefined) || [];
+      for (const ps of pStreams) {
+        const fmt = String(ps.format || '').toUpperCase();
+        const url = String(ps.url || '').trim();
+        const sc = String(ps.signCookie || '').trim();
+        if (!primaryStreamId && ps.id) primaryStreamId = String(ps.id);
+        if (!signCookie && sc) signCookie = sc;
+        if (!url) continue;
+
+        if (fmt === 'MP4') {
+          streams.push({
+            id: String(ps.id || ''),
+            resolutions: ps.resolutions as string | number | undefined,
+            format: 'MP4',
+            url,
+            size: (ps.size as string | number | undefined) || undefined,
+            duration: Number(ps.duration) || undefined,
+            codecName: String(ps.codecName || 'h264'),
+            sourceKind: 'mobile-playinfo',
+            signCookie: sc || undefined,
+          });
+        } else if (fmt === 'DASH') {
+          dash.push({
+            id: String(ps.id || ''),
+            format: 'DASH',
+            url,
+            resolutions: String(ps.resolutions || ''),
+            codecName: String(ps.codecName || ''),
+            signCookie: sc || undefined,
+          });
+        } else if (fmt === 'HLS' || fmt === 'M3U8') {
+          hls.push({
+            id: String(ps.id || ''),
+            format: 'HLS',
+            url,
+            resolutions: String(ps.resolutions || ''),
+            signCookie: sc || undefined,
+          });
+        }
+      }
+    }
+
+    return {
+      domain: MOBILE_HOST_POOL[0],
+      referer: '',
+      se: targetSe,
+      ep: targetEp,
+      resolved_se: targetSe,
+      resolved_ep: targetEp,
+      backend: 'mobile' as const,
+      signCookie,
+      primaryStreamId,
+      data: {
+        hasResource: streams.length > 0 || dash.length > 0 || hls.length > 0,
+        streams,
+        hls,
+        dash,
+      },
+    };
+  };
+
+  const first = await attemptForEpisode(se, ep);
+  if ((first.data.streams?.length || 0) > 0) return first;
+
+  // Bidirectional fallback if movie vs series indexing differs
+  if (se === 0 && ep === 0) {
+    const asSeries = await attemptForEpisode(1, 1);
+    if ((asSeries.data.streams?.length || 0) > 0) return asSeries;
+  } else {
+    const asMovie = await attemptForEpisode(0, 0);
+    if ((asMovie.data.streams?.length || 0) > 0) return asMovie;
+  }
+
+  return first;
+}
+
 export async function resolveStream(
   subjectId: string,
   detailPath: string,
   se: number,
-  ep: number
+  ep: number,
+  preferBackend?: 'h5' | 'mobile'
 ): Promise<ResolvedStreamInternal> {
-  const key = `${subjectId}|${detailPath}|${se}|${ep}`;
+  const key = `${subjectId}|${detailPath}|${se}|${ep}|${preferBackend || 'auto'}`;
   const now = Date.now();
   const hit = streamCache.get(key);
   if (hit && now < hit.expiresAt) {
@@ -556,9 +1097,71 @@ export async function resolveStream(
     }
   }
 
-  const result = await resolveStreamUncached(subjectId, detailPath, se, ep);
+  let result: ResolvedStreamInternal | null = null;
+
+  if (preferBackend !== 'mobile' && detailPath && detailPath !== subjectId) {
+    try {
+      const h5 = await resolveStreamH5(subjectId, detailPath, se, ep);
+      if (h5.data.hasResource && (h5.data.streams?.length || 0) > 0) {
+        result = h5;
+      }
+    } catch {
+      // Fall through cleanly to Mobile Signed BFF
+    }
+  }
+
+  if (!result) {
+    result = await resolveMobileStream(subjectId, se, ep);
+  }
+
   streamCache.set(key, { result, expiresAt: now + STREAM_CACHE_TTL_MS });
   return result;
+}
+
+export async function getMobileSubjectDetails(subjectId: string): Promise<{
+  title: string;
+  dubs: MovieBoxDubVariant[];
+  resourceDetectors: unknown[];
+  raw: Record<string, unknown>;
+}> {
+  const now = Date.now();
+  const cached = detailCache.get(subjectId);
+
+  const json = await mobileBffRequest(
+    '/wefeed-mobile-bff/subject-api/get',
+    'GET',
+    { subjectId }
+  );
+  const data = (json.data as Record<string, unknown>) || {};
+  const rawDubs = (data.dubs as Array<Record<string, unknown>> | undefined) || [];
+  const dubs: MovieBoxDubVariant[] = rawDubs
+    .map((d) => ({
+      subject_id: String(d.subjectId || ''),
+      lan_name: String(d.lanName || d.lanCode || 'Unknown'),
+      lan_code: String(d.lanCode || ''),
+      original: Boolean(d.original),
+      type: Number(d.type ?? 0),
+    }))
+    .filter((d) => d.subject_id && d.type === 0); // type 0 = audio dub tracks (type 1 = baked sub variants)
+
+  const title = String(data.title || cached?.title || '');
+  if (detailCache.size > 64) {
+    for (const [k, v] of detailCache.entries()) {
+      if (v.expiresAt <= now) detailCache.delete(k);
+    }
+  }
+  detailCache.set(subjectId, {
+    title,
+    dubs,
+    expiresAt: now + DETAIL_CACHE_TTL_MS,
+  });
+
+  return {
+    title,
+    dubs,
+    resourceDetectors: (data.resourceDetectors as unknown[]) || [],
+    raw: data,
+  };
 }
 
 export async function resolveCaptions(
@@ -571,32 +1174,98 @@ export async function resolveCaptions(
   const streams = stream.data.streams || [];
   const dash = stream.data.dash || [];
 
-  let streamId: string | undefined;
+  let streamId = stream.primaryStreamId;
   let streamFormat = 'MP4';
 
-  if (streams.length > 0) {
-    streamId = streams[0].id;
-    streamFormat = streams[0].format || 'MP4';
-  } else if (dash.length > 0) {
-    streamId = dash[0].id;
-    streamFormat = dash[0].format || 'DASH';
+  if (stream.backend === 'h5') {
+    if (streams.length > 0) {
+      streamId = streams[0].id;
+      streamFormat = streams[0].format || 'MP4';
+    } else if (dash.length > 0) {
+      streamId = dash[0].id;
+      streamFormat = dash[0].format || 'DASH';
+    }
+
+    if (streamId && detailPath && detailPath !== subjectId) {
+      try {
+        const capPath = `/subject/caption?format=${encodeURIComponent(
+          streamFormat
+        )}&id=${encodeURIComponent(streamId)}&subjectId=${encodeURIComponent(
+          subjectId
+        )}&detailPath=${encodeURIComponent(detailPath)}`;
+
+        const data = await bffRequest(capPath);
+        const inner = data.data;
+        const list = Array.isArray(inner)
+          ? (inner as MovieBoxCaption[])
+          : inner && typeof inner === 'object'
+            ? ((inner as { captions?: MovieBoxCaption[] }).captions || [])
+            : [];
+        if (list.length > 0) return list;
+      } catch {
+        // Fallback to Mobile BFF get-stream-captions below
+      }
+    }
   }
 
-  if (!streamId) return [];
-
-  const capPath = `/subject/caption?format=${encodeURIComponent(
-    streamFormat
-  )}&id=${encodeURIComponent(streamId)}&subjectId=${encodeURIComponent(
-    subjectId
-  )}&detailPath=${encodeURIComponent(detailPath)}`;
-
-  const data = await bffRequest(capPath);
-  const inner = data.data;
-  if (Array.isArray(inner)) return inner as MovieBoxCaption[];
-  if (inner && typeof inner === 'object') {
-    return ((inner as { captions?: MovieBoxCaption[] }).captions || []) as MovieBoxCaption[];
+  // Mobile BFF caption resolver (`get-stream-captions`)
+  let targetStreamId = streamId;
+  if (!targetStreamId) {
+    try {
+      const playParams: Record<string, string | number> = { subjectId };
+      if (stream.resolved_se > 0) playParams.se = stream.resolved_se;
+      if (stream.resolved_ep > 0) playParams.ep = stream.resolved_ep;
+      const p2 = await mobileBffRequest(
+        '/wefeed-mobile-bff/subject-api/play-info/v2',
+        'GET',
+        playParams,
+        undefined,
+        {
+          'User-Agent': 'MovieBox/4.0.02 (Android 14; Pixel 6)',
+          'X-M-Version': '4.0.02',
+        }
+      );
+      const pStreams =
+        ((p2.data as { streams?: Array<{ id?: string }> })?.streams || []);
+      targetStreamId = pStreams[0]?.id ? String(pStreams[0].id) : undefined;
+    } catch {
+      // Ignore play-info lookup error
+    }
   }
+
+  if (targetStreamId) {
+    try {
+      const capRes = await mobileBffRequest(
+        '/wefeed-mobile-bff/subject-api/get-stream-captions',
+        'GET',
+        { subjectId, streamId: targetStreamId }
+      );
+      const extCaptions =
+        ((capRes.data as { extCaptions?: MovieBoxCaption[] })?.extCaptions ||
+          []) as MovieBoxCaption[];
+      if (extCaptions.length > 0) return extCaptions;
+    } catch {
+      // Ignore caption lookup error
+    }
+  }
+
   return [];
+}
+
+export function sortMp4Streams<
+  T extends { resolutions?: number | string; codecName?: string; codec?: string }
+>(streams: T[]): T[] {
+  return [...streams].sort((a, b) => {
+    const codecA = String(a.codecName || a.codec || 'h264').toLowerCase();
+    const codecB = String(b.codecName || b.codec || 'h264').toLowerCase();
+    const h264A = codecA.includes('264') || codecA.includes('avc') ? 1 : 0;
+    const h264B = codecB.includes('264') || codecB.includes('avc') ? 1 : 0;
+    if (h264B !== h264A) return h264B - h264A;
+
+    const resA = parseInt(String(a.resolutions || '0'), 10) || 0;
+    const resB = parseInt(String(b.resolutions || '0'), 10) || 0;
+    return resB - resA;
+  });
 }
 
 export function pickMp4Stream(
@@ -604,17 +1273,13 @@ export function pickMp4Stream(
   res: string
 ) {
   if (!streams || streams.length === 0) return null;
+  const sorted = sortMp4Streams(streams);
   if (!res || res === 'best') {
-    return [...streams].sort(
-      (a, b) => (Number(b.resolutions) || 0) - (Number(a.resolutions) || 0)
-    )[0];
+    return sorted[0];
   }
   const target = res.endsWith('p') ? res.slice(0, -1) : res;
   return (
-    streams.find((s) => String(s.resolutions) === target) ||
-    [...streams].sort(
-      (a, b) => (Number(b.resolutions) || 0) - (Number(a.resolutions) || 0)
-    )[0]
+    sorted.find((s) => String(s.resolutions) === target) || sorted[0]
   );
 }
 
@@ -701,7 +1366,7 @@ export async function searchMovieBox(
     host
   );
   const inner = (data.data as Record<string, unknown>) || {};
-  const raw = ((inner.items || inner.list || []) as Array<Record<string, unknown>>);
+  const raw = (inner.items || inner.list || []) as Array<Record<string, unknown>>;
 
   const items: MovieBoxSubjectItem[] = raw
     .map((sub) => ({
@@ -714,12 +1379,90 @@ export async function searchMovieBox(
       rating: (sub.imdbRatingValue as string | number | undefined) || null,
       release_date: (sub.releaseDate as string | undefined) || null,
       subject_type: (sub.subjectType as number | undefined) || null,
+      backend: 'h5' as const,
     }))
     .filter((item) => item.subject_id && item.slug);
 
   const pager = (inner.pager as { totalCount?: number } | undefined) || {};
   const total = Number(pager.totalCount || inner.total || items.length);
   return { query: q, host, page, total, items };
+}
+
+export async function searchMobileMovieBox(
+  q: string,
+  page = 1,
+  perPage = 20,
+  subjectType = 0
+): Promise<{
+  query: string;
+  backend: 'mobile';
+  page: number;
+  total: number;
+  items: MovieBoxSubjectItem[];
+}> {
+  const payload = {
+    keyword: q,
+    page,
+    perPage,
+    pageSize: perPage,
+    subjectType,
+    type: subjectType,
+    q,
+  };
+
+  let json: Record<string, unknown>;
+  try {
+    json = await mobileBffRequest(
+      '/wefeed-mobile-bff/subject-api/search/v2',
+      'POST',
+      {},
+      payload
+    );
+  } catch {
+    json = await mobileBffRequest(
+      '/wefeed-mobile-bff/subject-api/search',
+      'POST',
+      {},
+      payload
+    );
+  }
+
+  const inner = (json.data as Record<string, unknown>) || {};
+  const results = (inner.results as Array<Record<string, unknown>> | undefined) || [];
+  const flatRaw: Array<Record<string, unknown>> = [];
+
+  for (const group of results) {
+    const subs = (group.subjects as Array<Record<string, unknown>> | undefined) || [];
+    flatRaw.push(...subs);
+  }
+  if (flatRaw.length === 0) {
+    const fallbackList =
+      ((inner.items || inner.list || []) as Array<Record<string, unknown>>) || [];
+    flatRaw.push(...fallbackList);
+  }
+
+  const items: MovieBoxSubjectItem[] = flatRaw
+    .map((sub) => {
+      const sid = String(sub.subjectId || '');
+      return {
+        name: String(sub.title || ''),
+        poster_url:
+          ((sub.cover as { url?: string } | undefined)?.url as string | undefined) ||
+          null,
+        slug: String(sub.detailPath || sid),
+        subject_id: sid,
+        badge: (sub.corner as string | undefined) || null,
+        rating: (sub.imdbRatingValue as string | number | undefined) || null,
+        release_date: (sub.releaseDate as string | undefined) || null,
+        subject_type: (sub.subjectType as number | undefined) || null,
+        backend: 'mobile' as const,
+      };
+    })
+    .filter((item) => item.subject_id);
+
+  const pager = (inner.pager as { totalCount?: number } | undefined) || {};
+  const total = Number(pager.totalCount || inner.total || items.length);
+  return { query: q, backend: 'mobile', page, total, items };
 }
 
 function normalizeTitleForCompare(title: string): string {
@@ -740,13 +1483,14 @@ export function rankMovieBoxCandidates(
 ): MovieBoxSubjectItem[] {
   const normTarget = normalizeTitleForCompare(targetTitle);
 
-  // Filter out non-video subjects (e.g., subject_type 6 = audio/soundtrack) when video candidates exist
   const videoItems = items.filter(
-    (item) => item.subject_type === 1 || item.subject_type === 2 || item.subject_type == null
+    (item) =>
+      item.subject_type === 1 ||
+      item.subject_type === 2 ||
+      item.subject_type == null
   );
   const pool = videoItems.length > 0 ? videoItems : items;
 
-  // Deduplicate by subject_id before ranking, preferring items whose year matches targetYear
   const byId = new Map<string, MovieBoxSubjectItem>();
   for (const item of pool) {
     const existing = byId.get(item.subject_id);
@@ -754,8 +1498,18 @@ export function rankMovieBoxCandidates(
       byId.set(item.subject_id, item);
       continue;
     }
-    if (targetYear && item.release_date?.startsWith(String(targetYear))) {
-      byId.set(item.subject_id, item);
+    // Prefer H5 slug when subject_id matches, or year match
+    const yearMatch =
+      targetYear && item.release_date?.startsWith(String(targetYear));
+    if (
+      (item.backend === 'h5' && existing.backend !== 'h5') ||
+      yearMatch
+    ) {
+      byId.set(item.subject_id, {
+        ...existing,
+        ...item,
+        slug: existing.backend === 'h5' ? existing.slug : item.slug,
+      });
     }
   }
 
@@ -768,7 +1522,6 @@ export function rankMovieBoxCandidates(
         s += 55;
       else if (normName.includes(normTarget)) s += 30;
 
-      // Prefer original/untagged over [CAM], trailers, recaps, or soundtracks
       if (/\[cam\]/i.test(item.name)) s -= 25;
       if (/\b(soundtrack|ost|recap|trailer|teaser)\b/i.test(item.name)) s -= 60;
       if (item.subject_type && item.subject_type !== 1 && item.subject_type !== 2) {
@@ -783,6 +1536,7 @@ export function rankMovieBoxCandidates(
 
       if (targetKind === 'film' && item.subject_type === 1) s += 20;
       if (targetKind === 'series' && item.subject_type === 2) s += 20;
+      if (item.backend === 'h5') s += 5; // Slight preference for H5 direct h264 1080p
 
       return s;
     };
@@ -804,20 +1558,52 @@ export async function probeProvider(host: string) {
     });
     const elapsedMs = Date.now() - start;
     if (resp.ok) {
-      markSuccess(host, elapsedMs);
+      markMapSuccess(providerState, host, elapsedMs);
       return { host, alive: true, latency_ms: elapsedMs };
     }
-    markFailure(host, `HTTP ${resp.status}`);
+    markMapFailure(providerState, host, `HTTP ${resp.status}`);
     return { host, alive: false, error: `HTTP ${resp.status}` };
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
-    markFailure(host, msg);
+    markMapFailure(providerState, host, msg);
     return { host, alive: false, error: msg.slice(0, 120) };
   }
 }
 
+export async function probeMobileNode(baseUrl: string) {
+  const start = Date.now();
+  try {
+    const parsedBase = new URL(baseUrl);
+    const fullUrl = `${baseUrl}/wefeed-mobile-bff/user-api/visitor-login?host=${encodeURIComponent(
+      parsedBase.hostname
+    )}`;
+    const resp = await fetch(fullUrl, {
+      method: 'POST',
+      headers: buildMobileHeaders(baseUrl, 'POST', fullUrl, '{}'),
+      body: '{}',
+      signal: AbortSignal.timeout(PROBE_TIMEOUT_MS),
+    });
+    const elapsedMs = Date.now() - start;
+    if (resp.ok) {
+      captureMobileXUser(resp);
+      markMapSuccess(mobileProviderState, baseUrl, elapsedMs);
+      return { host: baseUrl, alive: true, latency_ms: elapsedMs };
+    }
+    markMapFailure(mobileProviderState, baseUrl, `HTTP ${resp.status}`);
+    return { host: baseUrl, alive: false, error: `HTTP ${resp.status}` };
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    markMapFailure(mobileProviderState, baseUrl, msg);
+    return { host: baseUrl, alive: false, error: msg.slice(0, 120) };
+  }
+}
+
 export async function probeAllProviders() {
-  return Promise.all(KNOWN_HOSTS.map((h) => probeProvider(h)));
+  const [h5Results, mobileResults] = await Promise.all([
+    Promise.all(KNOWN_HOSTS.map((h) => probeProvider(h))),
+    Promise.all(MOBILE_HOST_POOL.map((m) => probeMobileNode(m))),
+  ]);
+  return [...h5Results, ...mobileResults];
 }
 
 export function resetAllProviders() {
@@ -827,13 +1613,20 @@ export function resetAllProviders() {
     st.circuitOpenUntil = 0;
     st.lastError = null;
   }
+  for (const st of mobileProviderState.values()) {
+    st.alive = true;
+    st.consecutiveFailures = 0;
+    st.circuitOpenUntil = 0;
+    st.lastError = null;
+  }
   bearerTokens.clear();
+  mobileTokenCache = null;
   domainCache = { value: '', expiresAt: 0 };
 }
 
-export function getProvidersSnapshot() {
+function serializeProviderList(stateMap: Map<string, ProviderStatus>) {
   const now = Date.now();
-  const list = Array.from(providerState.values()).map((st) => ({
+  return Array.from(stateMap.values()).map((st) => ({
     host: st.host,
     alive: st.alive,
     circuit_open: st.circuitOpenUntil > now,
@@ -843,13 +1636,24 @@ export function getProvidersSnapshot() {
     avg_latency_ms: Math.round(st.avgLatencyMs),
     last_error: st.lastError,
   }));
+}
+
+export function getProvidersSnapshot() {
+  const h5List = serializeProviderList(providerState);
+  const mobileList = serializeProviderList(mobileProviderState);
 
   return {
     default_host: DEFAULT_HOST,
-    provider_count: list.length,
-    healthy: list.filter((p) => p.alive && !p.circuit_open).length,
-    degraded: list.filter((p) => !p.alive || p.circuit_open).length,
-    providers: list,
+    provider_count: h5List.length,
+    healthy: h5List.filter((p) => p.alive && !p.circuit_open).length,
+    degraded: h5List.filter((p) => !p.alive || p.circuit_open).length,
+    providers: h5List,
+    mobile_cluster: {
+      provider_count: mobileList.length,
+      healthy: mobileList.filter((p) => p.alive && !p.circuit_open).length,
+      degraded: mobileList.filter((p) => !p.alive || p.circuit_open).length,
+      providers: mobileList,
+    },
     circuit_breaker: {
       threshold: CIRCUIT_BREAKER_THRESHOLD,
       window_seconds: CIRCUIT_BREAKER_SECONDS,
@@ -872,15 +1676,34 @@ export function getHealthSnapshot() {
     };
   }
 
+  const mobileMap: Record<
+    string,
+    { alive: boolean; latency_ms: number; fails: number; circuit_open: boolean }
+  > = {};
+  for (const st of mobileProviderState.values()) {
+    mobileMap[st.host] = {
+      alive: st.alive,
+      latency_ms: Math.round(st.avgLatencyMs),
+      fails: st.consecutiveFailures,
+      circuit_open: st.circuitOpenUntil > now,
+    };
+  }
+
   return {
     status: 'ok',
     version: MOVIEBOX_API_VERSION,
     default_host: DEFAULT_HOST,
     known_hosts: KNOWN_HOSTS,
+    mobile_hosts: MOBILE_HOST_POOL,
     providers: providersMap,
+    mobile_providers: mobileMap,
     tokens_cached: bearerTokens.size,
+    mobile_token_active: Boolean(mobileTokenCache?.token),
     domain_cached: domainCache.value || null,
-    domain_expires_in: domainCache.expiresAt > now ? Math.round((domainCache.expiresAt - now) / 1000) : 0,
+    domain_expires_in:
+      domainCache.expiresAt > now
+        ? Math.round((domainCache.expiresAt - now) / 1000)
+        : 0,
     stream_cache_size: streamCache.size,
     home_cache_size: homeCache.size,
   };
@@ -903,19 +1726,38 @@ export async function handleStreamProxy(
   }
 
   if (!isAllowedExternalMediaUrl(picked.url)) {
-    res.status(502).json({ error: 'Upstream stream URL rejected by safety policy.' });
+    res
+      .status(502)
+      .json({ error: 'Upstream stream URL rejected by safety policy.' });
     return;
   }
 
-  const reqHeaders: Record<string, string> = {
-    'User-Agent': BASE_USER_AGENT,
-    Referer: stream.referer,
-    Accept: '*/*',
-  };
+  const rangeHeader =
+    typeof req.headers.range === 'string' && req.headers.range
+      ? req.headers.range
+      : undefined;
 
-  if (typeof req.headers.range === 'string' && req.headers.range) {
-    reqHeaders.Range = req.headers.range;
-  }
+  const isMobileSource =
+    picked.sourceKind === 'mobile-resource' ||
+    picked.sourceKind === 'mobile-playinfo' ||
+    stream.backend === 'mobile';
+
+  const makeUpstreamHeaders = (noRefererMode: boolean): Record<string, string> => {
+    const hdrs: Record<string, string> = {
+      'User-Agent': noRefererMode ? 'okhttp/4.11.0' : BASE_USER_AGENT,
+      Accept: '*/*',
+    };
+    if (!noRefererMode && stream.referer) {
+      hdrs.Referer = stream.referer;
+    }
+    if (picked.signCookie) {
+      hdrs.Cookie = picked.signCookie;
+    }
+    if (rangeHeader) {
+      hdrs.Range = rangeHeader;
+    }
+    return hdrs;
+  };
 
   const abortController = new AbortController();
   res.on('close', () => {
@@ -924,11 +1766,23 @@ export async function handleStreamProxy(
     }
   });
 
-  const upstreamResp = await fetch(picked.url, {
+  let upstreamResp = await fetch(picked.url, {
     method: 'GET',
-    headers: reqHeaders,
+    headers: makeUpstreamHeaders(isMobileSource),
     signal: abortController.signal,
   });
+
+  // Fallback retry without Referer if CDN returns 403/429 (common on bcdn.hakunaymatata.com)
+  if (
+    (upstreamResp.status === 403 || upstreamResp.status === 429) &&
+    !isMobileSource
+  ) {
+    upstreamResp = await fetch(picked.url, {
+      method: 'GET',
+      headers: makeUpstreamHeaders(true),
+      signal: abortController.signal,
+    });
+  }
 
   if (upstreamResp.status >= 400 || !upstreamResp.body) {
     res
@@ -970,25 +1824,41 @@ export async function handleStreamProxy(
 }
 
 export const MOVIEBOX_DOCS_SPEC = {
-  name: 'MovieBox API Pro (Integrated TypeScript Port)',
+  name: 'MovieBox Dual-Layer API (H5 Web BFF + Mobile/TV Signed Internal BFF)',
   version: MOVIEBOX_API_VERSION,
-  sourceRepo: 'https://github.com/faisaljs/Moviebox-API',
-  author: 'Faisal (@faisaljs)',
-  upstreamBase: API_BASE,
-  capabilities: [
-    'Pure REST BFF integration — zero HTML scraping or headless browsers',
-    '7-mirror provider failover with per-host latency tracking & 60s circuit breaker',
-    'Automated per-host guest JWT harvesting & rotated token capture',
-    'Bidirectional movie (0,0) <-> series (1,1) stream resolution',
-    'Range-aware MP4 stream passthrough proxy (206 Partial Content seeking)',
-    'Inline SRT -> WebVTT subtitle conversion for HTML5 <track> captions',
+  sourceRepos: [
+    'https://github.com/faisaljs/Moviebox-API',
+    'https://github.com/solo12345689/moviebox-internal-api/blob/main/OFFICIAL_API_DOCUMENTATION.md',
   ],
+  sourceRepo: 'https://github.com/faisaljs/Moviebox-API',
+  officialDocsUrl:
+    'https://github.com/solo12345689/moviebox-internal-api/blob/main/OFFICIAL_API_DOCUMENTATION.md',
+  author: 'Faisal (@faisaljs) & MovieBox Internal Spec (@solo12345689)',
+  upstreamBase: `${API_BASE} + https://api6.aoneroom.com/wefeed-mobile-bff`,
+  capabilities: [
+    'Dual-layer resolution: 7 H5 Web BFF mirrors + 8 signed Mobile/TV Internal BFF edge nodes',
+    'Cryptographic request signing (x-tr-signature HMAC-MD5, X-Client-Token, X-Client-Build, visitor-login)',
+    'Automatic fallback to wefeed-mobile-bff search/v2 & resource/v2 (isVip=true) for full global catalog',
+    'Multi-language Audio Dub discovery via subject-api/get (dubs[] & resourceDetectors)',
+    'Range-aware MP4 stream proxy (206 Partial Content seeking) with smart CDN header negotiation',
+    'Inline SRT -> WebVTT conversion from both H5 /subject/caption and Mobile /get-stream-captions',
+  ],
+  signingSpec: {
+    headers: [
+      'x-tr-signature: {timestamp_ms}|2|{base64(hmac_md5(canonical))}',
+      'X-Client-Token: {timestamp_ms},{md5(reversed_timestamp)}',
+      'X-Client-Build: {stamp}.{md5(cert_sha256 + "oneroom" + stamp)}',
+      'X-Client-Info: Android package/device/region telemetry JSON (sp_code: 90101)',
+    ],
+    canonicalFormat:
+      'METHOD\\nAccept\\nContent-Type\\nContent-Length\\nTimestampMs\\nBodyMD5\\nPath?SortedQuery',
+  },
   endpoints: [
     {
       group: 'Home & Browse',
       method: 'GET',
       path: '/api/moviebox/home',
-      purpose: 'Featured sections and banners from MovieBox home feed',
+      purpose: 'Featured sections and banners from MovieBox H5 home feed',
     },
     {
       group: 'Home & Browse',
@@ -1012,25 +1882,37 @@ export const MOVIEBOX_DOCS_SPEC = {
       group: 'Search & Metadata',
       method: 'GET',
       path: '/api/moviebox/search?q={query}&page=1',
-      purpose: 'Full-text search across MovieBox subjects',
+      purpose: 'Full-text search across MovieBox H5 + Mobile BFF fallback',
     },
     {
       group: 'Search & Metadata',
       method: 'GET',
-      path: '/api/moviebox/search/suggest?q={query}&enrich=true',
-      purpose: 'Typeahead suggestions with optional slug enrichment',
+      path: '/api/moviebox/mobile/search?q={query}&page=1',
+      purpose: 'Direct signed Mobile BFF subject-api/search/v2 query',
+    },
+    {
+      group: 'Search & Metadata',
+      method: 'GET',
+      path: '/api/moviebox/search/suggest?q={query}',
+      purpose: 'Typeahead suggestions against MovieBox BFF',
     },
     {
       group: 'Search & Metadata',
       method: 'GET',
       path: '/api/moviebox/detail/{slug}',
-      purpose: 'Full metadata tree for a subject slug',
+      purpose: 'Full H5 metadata tree for a subject slug',
+    },
+    {
+      group: 'Search & Metadata',
+      method: 'GET',
+      path: '/api/moviebox/dubs/{subjectId}',
+      purpose: 'Available multi-language audio dubs & resourceDetectors via Mobile BFF subject-api/get',
     },
     {
       group: 'Streams & Subtitles',
       method: 'GET',
       path: '/api/moviebox/resolve?title={title}&year={year}&kind=film|series&se=1&ep=1',
-      purpose: 'Auto-match TMDB title to MovieBox subject and resolve MP4/HLS/DASH + captions',
+      purpose: 'Dual-layer auto-match (H5 + Mobile BFF), MP4/DASH sources, audio dubs & captions',
     },
     {
       group: 'Streams & Subtitles',
@@ -1042,13 +1924,13 @@ export const MOVIEBOX_DOCS_SPEC = {
       group: 'Streams & Subtitles',
       method: 'GET',
       path: '/api/moviebox/stream/{subjectId}/proxy?detail_path={slug}&res=best',
-      purpose: 'Range-aware MP4 passthrough with upstream Referer headers',
+      purpose: 'Range-aware MP4 passthrough with smart H5/Mobile CDN header negotiation',
     },
     {
       group: 'Streams & Subtitles',
       method: 'GET',
       path: '/api/moviebox/stream/{subjectId}/captions?detail_path={slug}',
-      purpose: 'Subtitle language list for episode or film',
+      purpose: 'Unified subtitle track list (H5 + Mobile get-stream-captions)',
     },
     {
       group: 'Streams & Subtitles',
@@ -1060,25 +1942,25 @@ export const MOVIEBOX_DOCS_SPEC = {
       group: 'Providers & Health',
       method: 'GET',
       path: '/api/moviebox/providers',
-      purpose: 'Live provider mirror health and circuit breaker state',
+      purpose: 'Live health & circuit breaker state for all 7 H5 mirrors + 8 Mobile BFF nodes',
     },
     {
       group: 'Providers & Health',
       method: 'POST',
       path: '/api/moviebox/providers/probe',
-      purpose: 'Force-probe all 7 MovieBox mirror hosts immediately',
+      purpose: 'Force-probe all 15 H5 mirrors & Mobile BFF edge nodes immediately',
     },
     {
       group: 'Providers & Health',
       method: 'POST',
       path: '/api/moviebox/providers/reset',
-      purpose: 'Reset circuit breakers, token cache, and player domain cache',
+      purpose: 'Reset all circuit breakers, H5/Mobile tokens, and player domain cache',
     },
     {
       group: 'Providers & Health',
       method: 'GET',
       path: '/api/moviebox/health',
-      purpose: 'Liveness, cache metrics, and provider snapshot',
+      purpose: 'Liveness, token status, cache metrics, and cluster snapshot',
     },
   ],
 };
