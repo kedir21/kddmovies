@@ -140,7 +140,8 @@ export function buildMovieBoxProxyUrl(
   detailPath: string,
   se: number,
   ep: number,
-  res = 'best'
+  res = 'best',
+  codec?: string
 ): string {
   const qs = new URLSearchParams({
     se: String(se),
@@ -148,6 +149,7 @@ export function buildMovieBoxProxyUrl(
     res,
   });
   if (detailPath) qs.set('detail_path', detailPath);
+  if (codec) qs.set('codec', codec);
   return `/api/moviebox/stream/${encodeURIComponent(subjectId)}/proxy?${qs.toString()}`;
 }
 

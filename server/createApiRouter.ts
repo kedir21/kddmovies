@@ -1,4 +1,5 @@
 import express, { Request, Response, Router } from 'express';
+import { appConfig } from '../config/app.config';
 import {
   MOVIEBOX_DOCS_SPEC,
   bffRequest,
@@ -13,6 +14,7 @@ import {
   resetAllProviders,
   resolveCaptions,
   resolveStream,
+  scoreMovieBoxCandidate,
   searchMobileMovieBox,
   searchMovieBox,
   sortMp4Streams,
@@ -30,7 +32,8 @@ interface CacheEntry {
 const tmdbCache = new Map<string, CacheEntry>();
 
 export function getTmdbApiKey(): string | undefined {
-  const key = process.env.TMDB_API_KEY?.trim();
+  const key =
+    process.env.TMDB_API_KEY?.trim() || appConfig.tmdbApiKey.trim();
   return key && key.length > 0 ? key : undefined;
 }
 
@@ -633,10 +636,19 @@ export function createApiRouter(): Router {
           year || undefined,
           kind
         );
-        if (candidates.length === 0) {
+        const bestScore =
+          candidates.length > 0
+            ? scoreMovieBoxCandidate(
+                candidates[0],
+                title,
+                year || undefined,
+                kind
+              )
+            : -100;
+        if (candidates.length === 0 || bestScore < 55) {
           res.status(404).json({
             error: `No MovieBox match found for "${title}".`,
-            candidates: [],
+            candidates: candidates.slice(0, 5),
           });
           return;
         }
@@ -649,17 +661,23 @@ export function createApiRouter(): Router {
         resolveStream(chosenSubjectId, chosenSlug, se, ep),
         getMobileSubjectDetails(chosenSubjectId).catch(() => ({
           title: chosenName,
+          detailPath: chosenSlug,
           dubs: [],
           resourceDetectors: [],
         })),
       ]);
+
+      const finalSlug =
+        chosenSlug && chosenSlug !== chosenSubjectId
+          ? chosenSlug
+          : subjectDetails.detailPath || chosenSlug;
 
       const resolvedSe = stream.resolved_se;
       const resolvedEp = stream.resolved_ep;
       const captions = stream.data.hasResource
         ? await resolveCaptions(
             chosenSubjectId,
-            chosenSlug,
+            finalSlug,
             resolvedSe,
             resolvedEp
           ).catch(() => [])
@@ -681,7 +699,7 @@ export function createApiRouter(): Router {
       res.json({
         matched: {
           subject_id: chosenSubjectId,
-          detail_path: chosenSlug,
+          detail_path: finalSlug,
           name: chosenName || subjectDetails.title || title,
           backend: stream.backend,
         },
@@ -772,8 +790,22 @@ export function createApiRouter(): Router {
           typeof req.query.res === 'string' && /^[a-zA-Z0-9]{1,12}$/.test(req.query.res)
             ? req.query.res
             : 'best';
+        const codecPref =
+          typeof req.query.codec === 'string' &&
+          /^[a-zA-Z0-9._-]{1,16}$/.test(req.query.codec)
+            ? req.query.codec
+            : undefined;
 
-        await handleStreamProxy(req, res, subjectId, detailPath, se, ep, resPref);
+        await handleStreamProxy(
+          req,
+          res,
+          subjectId,
+          detailPath,
+          se,
+          ep,
+          resPref,
+          codecPref
+        );
       } catch (err) {
         if (!res.headersSent) {
           const status = (err as { status?: number }).status || 502;

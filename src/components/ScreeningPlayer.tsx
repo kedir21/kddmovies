@@ -1,10 +1,8 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   X,
   ChevronRight,
   ChevronLeft,
-  ShieldCheck,
-  ShieldOff,
   Server,
   Loader2,
   Subtitles,
@@ -18,6 +16,7 @@ import {
   MovieBoxCandidate,
   MovieBoxDubVariant,
   MovieBoxResolveResponse,
+  MovieBoxStreamSource,
   buildMovieBoxProxyUrl,
   buildMovieBoxSubtitleUrl,
   resolveMovieBoxStream,
@@ -34,6 +33,13 @@ interface ScreeningPlayerProps {
   onOpenDocs?: () => void;
 }
 
+interface PlaybackAttempt {
+  url: string;
+  isDirect: boolean;
+  resolution: string;
+  codec?: string;
+}
+
 const STREAM_SOURCES: Array<{ id: StreamSource; label: string }> = [
   { id: 'thugtv', label: 'ThugTV' },
   { id: 'vidstuck', label: 'VidStuck' },
@@ -41,6 +47,47 @@ const STREAM_SOURCES: Array<{ id: StreamSource; label: string }> = [
 ];
 
 const SUBTITLE_PREF_KEY = 'kd_movies_sub_lang';
+
+function checkHevcSupport(): boolean {
+  if (typeof document === 'undefined') return false;
+  try {
+    const v = document.createElement('video');
+    return Boolean(
+      v.canPlayType('video/mp4; codecs="hev1.1.6.L93.B0"') ||
+        v.canPlayType('video/mp4; codecs="hvc1.1.6.L93.B0"')
+    );
+  } catch {
+    return false;
+  }
+}
+
+function isHevcSource(src: MovieBoxStreamSource): boolean {
+  const codec = (src.codec || '').toLowerCase();
+  return codec.includes('hevc') || codec.includes('265') || codec.includes('hvc');
+}
+
+function pickInitialSourceIndex(
+  sources: MovieBoxStreamSource[],
+  hevcOk: boolean
+): number {
+  if (sources.length === 0) return 0;
+  const h264Indices = sources
+    .map((src, idx) => ({ src, idx }))
+    .filter(({ src }) => !isHevcSource(src));
+
+  const pool =
+    h264Indices.length > 0
+      ? h264Indices
+      : hevcOk
+        ? sources.map((src, idx) => ({ src, idx }))
+        : sources.map((src, idx) => ({ src, idx }));
+
+  const exact1080 = pool.find(({ src }) => src.resolution === '1080p');
+  if (exact1080) return exact1080.idx;
+  const exact720 = pool.find(({ src }) => src.resolution === '720p');
+  if (exact720) return exact720.idx;
+  return pool[0].idx;
+}
 
 export function ScreeningPlayer({
   film,
@@ -53,7 +100,6 @@ export function ScreeningPlayer({
   const [season, setSeason] = useState(initialSeason);
   const [episode, setEpisode] = useState(initialEpisode);
   const [source, setSource] = useState<StreamSource>('thugtv');
-  const [adblockEnabled, setAdblockEnabled] = useState(true);
 
   // MovieBox direct stream state
   const [mbLoading, setMbLoading] = useState(false);
@@ -65,7 +111,8 @@ export function ScreeningPlayer({
     subjectId: string;
     detailPath?: string;
   } | null>(null);
-  const [mbResolution, setMbResolution] = useState<string>('best');
+  const [mbSelectedSourceIdx, setMbSelectedSourceIdx] = useState<number>(0);
+  const [mbPlayAttempt, setMbPlayAttempt] = useState<number>(0);
   const [mbSubLang, setMbSubLang] = useState<string>(() => {
     try {
       return window.localStorage.getItem(SUBTITLE_PREF_KEY) || 'en';
@@ -75,12 +122,15 @@ export function ScreeningPlayer({
   });
 
   const videoRef = useRef<HTMLVideoElement>(null);
+  const hevcSupported = useMemo(() => checkHevcSupport(), []);
 
   useEffect(() => {
     setSeason(initialSeason);
     setEpisode(initialEpisode);
     setMbSelectedCandidate(null);
     setMbDubs([]);
+    setMbSelectedSourceIdx(0);
+    setMbPlayAttempt(0);
   }, [film.tmdbId, initialSeason, initialEpisode]);
 
   useEffect(() => {
@@ -142,19 +192,10 @@ export function ScreeningPlayer({
     };
   }, [onClose, source]);
 
-  // Block unexpected popup windows triggered from parent context while Ad-Shield is active
-  useEffect(() => {
-    if (!adblockEnabled) return;
-    const originalOpen = window.open;
-    window.open = () => null;
-    return () => {
-      window.open = originalOpen;
-    };
-  }, [adblockEnabled]);
-
   const loadMovieBox = useCallback(async () => {
     setMbLoading(true);
     setMbError(null);
+    setMbPlayAttempt(0);
     try {
       const resolved = await resolveMovieBoxStream({
         title: film.title,
@@ -173,15 +214,11 @@ export function ScreeningPlayer({
         setMbDubs(resolved.dubs);
       }
       if (resolved.sources.length > 0) {
-        const h264Sources = resolved.sources.filter(
-          (s) => !s.codec || !s.codec.toLowerCase().includes('hevc')
+        setMbSelectedSourceIdx(
+          pickInitialSourceIndex(resolved.sources, hevcSupported)
         );
-        const pool = h264Sources.length > 0 ? h264Sources : resolved.sources;
-        const preferred =
-          pool.find((s) => s.resolution === '1080p')?.resolution ||
-          pool[0].resolution ||
-          'best';
-        setMbResolution(preferred);
+      } else {
+        setMbSelectedSourceIdx(0);
       }
       if (!resolved.has_resource || resolved.sources.length === 0) {
         setMbError(
@@ -198,13 +235,89 @@ export function ScreeningPlayer({
     } finally {
       setMbLoading(false);
     }
-  }, [film.title, film.year, film.kind, season, episode, mbSelectedCandidate]);
+  }, [
+    film.title,
+    film.year,
+    film.kind,
+    season,
+    episode,
+    mbSelectedCandidate,
+    hevcSupported,
+  ]);
 
   useEffect(() => {
     if (source === 'moviebox') {
       loadMovieBox();
     }
   }, [source, loadMovieBox]);
+
+  const playbackAttempts = useMemo<PlaybackAttempt[]>(() => {
+    if (!mbData || !mbData.has_resource || mbData.sources.length === 0) {
+      return [];
+    }
+
+    const safeIdx =
+      mbSelectedSourceIdx >= 0 && mbSelectedSourceIdx < mbData.sources.length
+        ? mbSelectedSourceIdx
+        : 0;
+    const primary = mbData.sources[safeIdx];
+    const others = mbData.sources
+      .filter((_, idx) => idx !== safeIdx)
+      .sort((a, b) => {
+        const aPlayable = !isHevcSource(a) || hevcSupported ? 1 : 0;
+        const bPlayable = !isHevcSource(b) || hevcSupported ? 1 : 0;
+        return bPlayable - aPlayable;
+      });
+
+    const orderedSources = [primary, ...others];
+    const attempts: PlaybackAttempt[] = [];
+    const seenUrls = new Set<string>();
+
+    for (const src of orderedSources) {
+      const resLabel = src.resolution || 'best';
+      const proxyUrl = buildMovieBoxProxyUrl(
+        mbData.matched.subject_id,
+        mbData.matched.detail_path,
+        mbData.se,
+        mbData.ep,
+        resLabel,
+        src.codec
+      );
+
+      if (!seenUrls.has(proxyUrl)) {
+        seenUrls.add(proxyUrl);
+        attempts.push({
+          url: proxyUrl,
+          isDirect: false,
+          resolution: resLabel,
+          codec: src.codec,
+        });
+      }
+    }
+
+    return attempts;
+  }, [mbData, mbSelectedSourceIdx, hevcSupported]);
+
+  const activePlayback = playbackAttempts[mbPlayAttempt] || null;
+  const movieboxVideoUrl = activePlayback?.url || '';
+
+  const handleVideoError = () => {
+    if (mbPlayAttempt + 1 < playbackAttempts.length) {
+      setMbPlayAttempt((prev) => prev + 1);
+      return;
+    }
+
+    const onlyHevcAvailable =
+      !hevcSupported &&
+      Boolean(mbData?.sources.length) &&
+      mbData!.sources.every((s) => isHevcSource(s));
+
+    setMbError(
+      onlyHevcAvailable
+        ? 'This MovieBox stream only provides HEVC (H.265) video, which is not supported by your current browser. Please switch to ThugTV or VidStuck.'
+        : 'Unable to play the MovieBox MP4 stream in this browser. Try another quality or switch to ThugTV / VidStuck.'
+    );
+  };
 
   const isSeries = film.kind === 'series';
 
@@ -218,21 +331,6 @@ export function ScreeningPlayer({
         : `https://embed.thugtv.st/movie/${film.tmdbId}`;
 
   const totalSeasons = Math.max(film.seasons || film.seasonsList?.length || 1, 1);
-
-  const sandboxPolicy = adblockEnabled
-    ? 'allow-scripts allow-same-origin allow-forms allow-presentation allow-encrypted-media'
-    : undefined;
-
-  const movieboxVideoUrl =
-    mbData && mbData.has_resource && mbData.sources.length > 0
-      ? buildMovieBoxProxyUrl(
-          mbData.matched.subject_id,
-          mbData.matched.detail_path,
-          mbData.se,
-          mbData.ep,
-          mbResolution
-        )
-      : '';
 
   const availableCaptions = mbData?.captions || [];
   const activeCaption =
@@ -299,15 +397,19 @@ export function ScreeningPlayer({
             <>
               <select
                 aria-label="Stream quality"
-                value={mbResolution}
-                onChange={(e) => setMbResolution(e.target.value)}
+                value={mbSelectedSourceIdx}
+                onChange={(e) => {
+                  setMbError(null);
+                  setMbPlayAttempt(0);
+                  setMbSelectedSourceIdx(Number(e.target.value));
+                }}
                 className="h-9 rounded-full border border-white/15 bg-[#0E1013] px-3 font-mono text-xs text-[#F5F2EB] focus:border-[#D4AF6A] focus:outline-none cursor-pointer"
               >
                 {mbData.sources.map((src, idx) => {
                   const resValue = src.resolution || 'best';
                   const codecTag = src.codec ? ` · ${src.codec.toUpperCase()}` : '';
                   return (
-                    <option key={`${resValue}-${idx}`} value={resValue}>
+                    <option key={`${resValue}-${src.codec || 'mp4'}-${idx}`} value={idx}>
                       {resValue}
                       {codecTag}
                     </option>
@@ -366,31 +468,6 @@ export function ScreeningPlayer({
                 </div>
               )}
             </>
-          )}
-
-          {/* Ad-Shield Toggle (only relevant for iframe embed sources) */}
-          {source !== 'moviebox' && (
-            <button
-              type="button"
-              onClick={() => setAdblockEnabled((prev) => !prev)}
-              title={
-                adblockEnabled
-                  ? 'Popup & redirect blocker active. Click to switch to unrestricted mode if a source needs it.'
-                  : 'Ad-Shield disabled. Click to block embed popups and redirects.'
-              }
-              className={`inline-flex h-9 items-center gap-1.5 rounded-full border px-3.5 text-xs font-medium transition-colors whitespace-nowrap cursor-pointer ${
-                adblockEnabled
-                  ? 'border-[#D4AF6A]/60 bg-[#D4AF6A]/15 text-[#E2C285]'
-                  : 'border-white/15 bg-white/[0.04] text-[#9C9A94] hover:text-[#F5F2EB]'
-              }`}
-            >
-              {adblockEnabled ? (
-                <ShieldCheck className="h-3.5 w-3.5" />
-              ) : (
-                <ShieldOff className="h-3.5 w-3.5" />
-              )}
-              <span>{adblockEnabled ? 'Adblock On' : 'Adblock Off'}</span>
-            </button>
           )}
 
           {/* TV Season & Episode Controls */}
@@ -539,7 +616,7 @@ export function ScreeningPlayer({
                 controls
                 autoPlay
                 playsInline
-                crossOrigin="anonymous"
+                onError={handleVideoError}
                 className="h-full w-full bg-black"
               >
                 {activeCaption && mbData && (
@@ -562,13 +639,12 @@ export function ScreeningPlayer({
             )
           ) : (
             <iframe
-              key={`${embedUrl}-${adblockEnabled ? 'shield' : 'open'}`}
+              key={embedUrl}
               src={embedUrl}
               title={`${film.title} stream`}
               width="960"
               height="540"
               frameBorder="0"
-              sandbox={sandboxPolicy}
               allow="autoplay; fullscreen; picture-in-picture; encrypted-media"
               allowFullScreen
               referrerPolicy="origin"
@@ -585,7 +661,9 @@ export function ScreeningPlayer({
           {source === 'vidstuck'
             ? 'VidStuck'
             : source === 'moviebox'
-              ? 'MovieBox (Direct MP4 Proxy)'
+              ? activePlayback?.isDirect
+                ? 'MovieBox (Direct CDN MP4)'
+                : 'MovieBox (Direct MP4 Proxy)'
               : 'ThugTV'}
         </span>
 

@@ -1,29 +1,40 @@
 import crypto from 'crypto';
 import type { Request, Response } from 'express';
 import { Readable } from 'stream';
+import { appConfig } from '../config/app.config';
 
 export const MOVIEBOX_API_VERSION = '2.9.1 + Internal BFF v4';
 const API_BASE = 'https://h5-api.aoneroom.com/wefeed-h5api-bff';
-const DEFAULT_HOST = process.env.MOVIEBOX_HOST?.trim() || 'moviebox.ph';
-const KNOWN_HOSTS = (
-  process.env.MOVIEBOX_HOSTS?.trim() ||
-  'moviebox.ph,movie-box.co,movieboxonline.net,movieboxhd.net,123moviesfree.club,sflix.film,netnaija.film'
-)
-  .split(',')
-  .map((h) => h.trim())
-  .filter(Boolean);
+const DEFAULT_HOST =
+  process.env.MOVIEBOX_HOST?.trim() || appConfig.movieboxHost || 'moviebox.ph';
+const KNOWN_HOSTS = process.env.MOVIEBOX_HOSTS?.trim()
+  ? process.env.MOVIEBOX_HOSTS.trim()
+      .split(',')
+      .map((h) => h.trim())
+      .filter(Boolean)
+  : appConfig.movieboxHosts;
 
 // Mobile/TV Internal BFF edge cluster from OFFICIAL_API_DOCUMENTATION.md
-const MOBILE_HOST_POOL = (
-  process.env.MOVIEBOX_MOBILE_HOSTS?.trim() ||
-  'https://apig.inmoviebox.com,https://api6.aoneroom.com,https://api5.aoneroom.com,https://api4.aoneroom.com,https://api4sg.aoneroom.com,https://api3.aoneroom.com,https://api6sg.aoneroom.com,https://api.inmoviebox.com'
-)
-  .split(',')
-  .map((u) => u.trim().replace(/\/+$/, ''))
-  .filter(Boolean);
+const MOBILE_HOST_POOL = process.env.MOVIEBOX_MOBILE_HOSTS?.trim()
+  ? process.env.MOVIEBOX_MOBILE_HOSTS.trim()
+      .split(',')
+      .map((u) => u.trim().replace(/\/+$/, ''))
+      .filter(Boolean)
+  : appConfig.movieboxMobileHosts;
+
+const WEB_MIRROR_DOMAINS = [
+  'https://123moviesfree.club',
+  'https://movie-box.co',
+  'https://movieboxonline.net',
+  'https://sflix.film',
+  'https://netnaija.film',
+  'https://movieboxhd.net',
+  'https://h5-api.aoneroom.com',
+];
 
 const GATEWAY_SECRET_ONLINE =
   process.env.MOVIEBOX_GATEWAY_SECRET?.trim() ||
+  appConfig.movieboxGatewaySecret.trim() ||
   '76iRl07s0xSN9jqmEWAt79EBJZulIQIsV64FZr2O';
 const STOCK_CERT_SHA256 =
   '03d4b741632d136bc23e2de4c6adcdb7712f1980b619c183221801730bbd0410';
@@ -31,7 +42,8 @@ const BUILD_TAG_SALT = 'oneroom';
 const GATEWAY_APP_ID = '4U01pxRu278GqCZKY9';
 const SIGNATURE_BODY_MAX_BYTES = 102_400;
 
-const REQUEST_TIMEOUT_MS = Number(process.env.REQUEST_TIMEOUT_MS) || 20000;
+const REQUEST_TIMEOUT_MS =
+  Number(process.env.REQUEST_TIMEOUT_MS) || appConfig.requestTimeoutMs || 20000;
 const PROBE_TIMEOUT_MS = 8000;
 const DOMAIN_TTL_MS = 300_000;
 const STREAM_CACHE_TTL_MS = 30_000;
@@ -1077,6 +1089,82 @@ export async function resolveMobileStream(
   return first;
 }
 
+async function resolveWebMirrorStreams(
+  subjectId: string,
+  detailPath: string,
+  se: number,
+  ep: number
+): Promise<ResolvedStreamInternal | null> {
+  if (!detailPath || detailPath === subjectId) return null;
+  const mobileToken = await ensureMobileToken().catch(() => '');
+
+  const attemptOn = async (targetSe: number, targetEp: number) => {
+    for (const domain of WEB_MIRROR_DOMAINS) {
+      const playUrl = `${domain}/wefeed-h5api-bff/subject/play?subjectId=${encodeURIComponent(
+        subjectId
+      )}&se=${targetSe}&ep=${targetEp}&detailPath=${encodeURIComponent(
+        detailPath
+      )}&streamSignType=1&supportCodecs%5Bhevc%5D=1&supportCodecs%5Bh264%5D=1`;
+      const referer = `${domain}/movies/${detailPath}?id=${encodeURIComponent(
+        subjectId
+      )}&type=/movie/detail&detailSe=${targetSe || ''}&detailEp=${targetEp || ''}&lang=en`;
+      const headers: Record<string, string> = {
+        'User-Agent':
+          'Mozilla/5.0 (Linux; Android 15; Pixel 9) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/154.0.0.0 Mobile Safari/537.36',
+        Referer: referer,
+        Accept: 'application/json',
+        'x-client-info': '{"timezone":"Asia/Calcutta"}',
+        'x-request-lang': 'en',
+        'x-vip-restrict': '0',
+        'x-no-high-risk-restrict': '0',
+        'x-source': 'moviebox',
+      };
+      if (mobileToken) {
+        headers.Authorization = `Bearer ${mobileToken}`;
+      }
+
+      try {
+        const resp = await fetch(playUrl, {
+          method: 'GET',
+          headers,
+          signal: AbortSignal.timeout(6500),
+        });
+        if (!resp.ok) continue;
+        const json = (await resp.json()) as { data?: ResolvedStreamInternal['data'] };
+        const data = json.data || {};
+        const rawStreams = data.streams || [];
+        if (rawStreams.length > 0) {
+          data.streams = rawStreams.map((s) => ({
+            ...s,
+            sourceKind: 'h5' as const,
+          }));
+          return {
+            domain,
+            referer: `${domain}/`,
+            se: targetSe,
+            ep: targetEp,
+            resolved_se: targetSe,
+            resolved_ep: targetEp,
+            backend: 'h5' as const,
+            data,
+          };
+        }
+      } catch {
+        // Try next mirror domain
+      }
+    }
+    return null;
+  };
+
+  const first = await attemptOn(se, ep);
+  if (first) return first;
+
+  if (se === 0 && ep === 0) {
+    return attemptOn(1, 1);
+  }
+  return attemptOn(0, 0);
+}
+
 export async function resolveStream(
   subjectId: string,
   detailPath: string,
@@ -1097,21 +1185,61 @@ export async function resolveStream(
     }
   }
 
+  let effectiveSlug = detailPath;
   let result: ResolvedStreamInternal | null = null;
 
-  if (preferBackend !== 'mobile' && detailPath && detailPath !== subjectId) {
+  if (preferBackend !== 'mobile' && effectiveSlug && effectiveSlug !== subjectId) {
     try {
-      const h5 = await resolveStreamH5(subjectId, detailPath, se, ep);
+      const h5 = await resolveStreamH5(subjectId, effectiveSlug, se, ep);
       if (h5.data.hasResource && (h5.data.streams?.length || 0) > 0) {
         result = h5;
       }
     } catch {
-      // Fall through cleanly to Mobile Signed BFF
+      // Fall through cleanly to Web Mirror & Mobile Signed BFF
     }
   }
 
+  // If H5 didn't succeed, fetch slug from Mobile detailUrl (if missing) & try Web Mirrors (unlocks 1080p/720p H264!)
+  if (!result && preferBackend !== 'mobile') {
+    if (!effectiveSlug || effectiveSlug === subjectId) {
+      const details = await getMobileSubjectDetails(subjectId).catch(() => null);
+      if (details?.detailPath) {
+        effectiveSlug = details.detailPath;
+      }
+    }
+    if (effectiveSlug && effectiveSlug !== subjectId) {
+      result = await resolveWebMirrorStreams(subjectId, effectiveSlug, se, ep).catch(
+        () => null
+      );
+    }
+  }
+
+  // Also resolve Mobile BFF stream (for missing titles OR direct CDN MP4 fallback!)
+  const mobilePromise = resolveMobileStream(subjectId, se, ep).catch(() => null);
+
   if (!result) {
-    result = await resolveMobileStream(subjectId, se, ep);
+    const mob = await mobilePromise;
+    result = mob || {
+      domain: MOBILE_HOST_POOL[0],
+      referer: '',
+      se,
+      ep,
+      resolved_se: se,
+      resolved_ep: ep,
+      backend: 'mobile' as const,
+      data: { hasResource: false, streams: [], hls: [], dash: [] },
+    };
+  } else {
+    // Merge direct mobile MP4s as additional fallback streams (same episode match)
+    const mob = await mobilePromise;
+    if (mob && mob.data.streams && mob.data.streams.length > 0) {
+      const existingUrls = new Set((result.data.streams || []).map((s) => s.url));
+      const extras = mob.data.streams.filter((s) => s.url && !existingUrls.has(s.url));
+      result.data.streams = [...(result.data.streams || []), ...extras];
+      if (!result.data.dash?.length && mob.data.dash?.length) {
+        result.data.dash = mob.data.dash;
+      }
+    }
   }
 
   streamCache.set(key, { result, expiresAt: now + STREAM_CACHE_TTL_MS });
@@ -1120,6 +1248,7 @@ export async function resolveStream(
 
 export async function getMobileSubjectDetails(subjectId: string): Promise<{
   title: string;
+  detailPath: string;
   dubs: MovieBoxDubVariant[];
   resourceDetectors: unknown[];
   raw: Record<string, unknown>;
@@ -1142,7 +1271,12 @@ export async function getMobileSubjectDetails(subjectId: string): Promise<{
       original: Boolean(d.original),
       type: Number(d.type ?? 0),
     }))
-    .filter((d) => d.subject_id && d.type === 0); // type 0 = audio dub tracks (type 1 = baked sub variants)
+    .filter((d) => d.subject_id && d.type === 0); // type 0 = audio dub tracks
+
+  const detailUrlStr = String(data.detailUrl || '').trim();
+  const detailPath = detailUrlStr.includes('/')
+    ? detailUrlStr.split('/').filter(Boolean).pop() || ''
+    : detailUrlStr;
 
   const title = String(data.title || cached?.title || '');
   if (detailCache.size > 64) {
@@ -1158,6 +1292,7 @@ export async function getMobileSubjectDetails(subjectId: string): Promise<{
 
   return {
     title,
+    detailPath,
     dubs,
     resourceDetectors: (data.resourceDetectors as unknown[]) || [],
     raw: data,
@@ -1270,17 +1405,36 @@ export function sortMp4Streams<
 
 export function pickMp4Stream(
   streams: NonNullable<ResolvedStreamInternal['data']['streams']>,
-  res: string
+  res: string,
+  codecPref?: string
 ) {
   if (!streams || streams.length === 0) return null;
   const sorted = sortMp4Streams(streams);
-  if (!res || res === 'best') {
-    return sorted[0];
+  const normCodec = codecPref ? codecPref.toLowerCase() : '';
+  const target = res && res !== 'best' ? (res.endsWith('p') ? res.slice(0, -1) : res) : '';
+
+  if (target && normCodec) {
+    const exact = sorted.find(
+      (s) =>
+        String(s.resolutions) === target &&
+        String(s.codecName || 'h264').toLowerCase().includes(normCodec)
+    );
+    if (exact) return exact;
   }
-  const target = res.endsWith('p') ? res.slice(0, -1) : res;
-  return (
-    sorted.find((s) => String(s.resolutions) === target) || sorted[0]
-  );
+
+  if (target) {
+    const byRes = sorted.find((s) => String(s.resolutions) === target);
+    if (byRes) return byRes;
+  }
+
+  if (normCodec) {
+    const byCodec = sorted.find((s) =>
+      String(s.codecName || 'h264').toLowerCase().includes(normCodec)
+    );
+    if (byCodec) return byCodec;
+  }
+
+  return sorted[0];
 }
 
 export function srtToVtt(srt: string): string {
@@ -1475,14 +1629,76 @@ function normalizeTitleForCompare(title: string): string {
     .trim();
 }
 
+export function scoreMovieBoxCandidate(
+  item: MovieBoxSubjectItem,
+  targetTitle: string,
+  targetYear?: number,
+  targetKind?: 'film' | 'series'
+): number {
+  const normTarget = normalizeTitleForCompare(targetTitle);
+  const normName = normalizeTitleForCompare(item.name);
+  const targetWords = normTarget.split(' ').filter(Boolean);
+  const nameWords = normName.split(' ').filter(Boolean);
+
+  let titleScore = 0;
+  if (normName === normTarget) {
+    titleScore = 100;
+  } else if (normName.startsWith(normTarget)) {
+    const extraDiff = Math.max(0, nameWords.length - targetWords.length);
+    titleScore = extraDiff === 0 ? 85 : Math.max(35, 70 - extraDiff * 12);
+  } else if (normTarget.startsWith(normName) && nameWords.length > 0) {
+    // Candidate is missing trailing words of the requested title (e.g. "Avengers" for "Avengers: Doomsday")
+    const missing = targetWords.length - nameWords.length;
+    titleScore = missing === 0 ? 80 : Math.max(5, 35 - missing * 20);
+  } else {
+    const nameSet = new Set(nameWords);
+    const matchedWords = targetWords.filter((w) => nameSet.has(w));
+    const ratio = targetWords.length > 0 ? matchedWords.length / targetWords.length : 0;
+    if (normName.includes(normTarget)) {
+      titleScore = 55;
+    } else if (ratio >= 0.75) {
+      titleScore = 45;
+    } else if (matchedWords.length > 0 && ratio >= 0.5) {
+      titleScore = 20;
+    }
+  }
+
+  if (titleScore === 0) return -100;
+
+  let s = titleScore;
+  if (/\[cam\]/i.test(item.name)) s -= 25;
+  if (/\b(soundtrack|ost|recap|trailer|teaser)\b/i.test(item.name)) s -= 60;
+  if (item.subject_type && item.subject_type !== 1 && item.subject_type !== 2) {
+    s -= 120;
+  }
+
+  if (targetYear && item.release_date) {
+    const y = Number(String(item.release_date).slice(0, 4));
+    if (Number.isFinite(y) && y > 1900) {
+      if (y === targetYear) s += 40;
+      else if (Math.abs(y - targetYear) <= 1) s += 15;
+      else if (targetKind === 'series' && y > targetYear) s += 0;
+      else if (Math.abs(y - targetYear) > 2) s -= 55;
+    }
+  }
+
+  if (targetKind === 'film' && item.subject_type === 1) s += 20;
+  if (targetKind === 'series' && item.subject_type === 2) s += 20;
+  if (item.backend === 'h5') s += 5;
+
+  if (titleScore < 35) {
+    return Math.min(s, titleScore + 15);
+  }
+
+  return s;
+}
+
 export function rankMovieBoxCandidates(
   items: MovieBoxSubjectItem[],
   targetTitle: string,
   targetYear?: number,
   targetKind?: 'film' | 'series'
 ): MovieBoxSubjectItem[] {
-  const normTarget = normalizeTitleForCompare(targetTitle);
-
   const videoItems = items.filter(
     (item) =>
       item.subject_type === 1 ||
@@ -1498,7 +1714,6 @@ export function rankMovieBoxCandidates(
       byId.set(item.subject_id, item);
       continue;
     }
-    // Prefer H5 slug when subject_id matches, or year match
     const yearMatch =
       targetYear && item.release_date?.startsWith(String(targetYear));
     if (
@@ -1513,36 +1728,11 @@ export function rankMovieBoxCandidates(
     }
   }
 
-  return Array.from(byId.values()).sort((a, b) => {
-    const score = (item: MovieBoxSubjectItem): number => {
-      let s = 0;
-      const normName = normalizeTitleForCompare(item.name);
-      if (normName === normTarget) s += 100;
-      else if (normName.startsWith(normTarget) || normTarget.startsWith(normName))
-        s += 55;
-      else if (normName.includes(normTarget)) s += 30;
-
-      if (/\[cam\]/i.test(item.name)) s -= 25;
-      if (/\b(soundtrack|ost|recap|trailer|teaser)\b/i.test(item.name)) s -= 60;
-      if (item.subject_type && item.subject_type !== 1 && item.subject_type !== 2) {
-        s -= 120;
-      }
-
-      if (targetYear && item.release_date) {
-        const y = Number(String(item.release_date).slice(0, 4));
-        if (y === targetYear) s += 35;
-        else if (Math.abs(y - targetYear) <= 1) s += 15;
-      }
-
-      if (targetKind === 'film' && item.subject_type === 1) s += 20;
-      if (targetKind === 'series' && item.subject_type === 2) s += 20;
-      if (item.backend === 'h5') s += 5; // Slight preference for H5 direct h264 1080p
-
-      return s;
-    };
-
-    return score(b) - score(a);
-  });
+  return Array.from(byId.values()).sort(
+    (a, b) =>
+      scoreMovieBoxCandidate(b, targetTitle, targetYear, targetKind) -
+      scoreMovieBoxCandidate(a, targetTitle, targetYear, targetKind)
+  );
 }
 
 export async function probeProvider(host: string) {
@@ -1716,10 +1906,11 @@ export async function handleStreamProxy(
   detailPath: string,
   se: number,
   ep: number,
-  resPref: string
+  resPref: string,
+  codecPref?: string
 ) {
   const stream = await resolveStream(subjectId, detailPath, se, ep);
-  const picked = pickMp4Stream(stream.data.streams || [], resPref);
+  const picked = pickMp4Stream(stream.data.streams || [], resPref, codecPref);
   if (!picked?.url) {
     res.status(502).json({ error: `No MP4 source for res=${resPref}.` });
     return;
@@ -1732,23 +1923,46 @@ export async function handleStreamProxy(
     return;
   }
 
-  const rangeHeader =
+  let rangeHeader =
     typeof req.headers.range === 'string' && req.headers.range
       ? req.headers.range
       : undefined;
 
+  // Vercel Serverless Functions cap single response bodies at ~4.5 MB.
+  // Cap open-ended Range requests to 3.25 MB chunks on Vercel so 206 streaming works seamlessly.
+  if (process.env.VERCEL === '1') {
+    const VERCEL_CHUNK_BYTES = 3_407_872;
+    if (!rangeHeader) {
+      rangeHeader = `bytes=0-${VERCEL_CHUNK_BYTES - 1}`;
+    } else {
+      const m = rangeHeader.match(/^bytes=(\d+)-(\d*)$/);
+      if (m) {
+        const startByte = Number(m[1]);
+        const endByte = m[2] ? Number(m[2]) : NaN;
+        if (
+          Number.isFinite(startByte) &&
+          (!Number.isFinite(endByte) || endByte - startByte >= VERCEL_CHUNK_BYTES)
+        ) {
+          rangeHeader = `bytes=${startByte}-${startByte + VERCEL_CHUNK_BYTES - 1}`;
+        }
+      }
+    }
+  }
+
   const isMobileSource =
     picked.sourceKind === 'mobile-resource' ||
     picked.sourceKind === 'mobile-playinfo' ||
-    stream.backend === 'mobile';
+    (stream.backend === 'mobile' && picked.sourceKind !== 'h5');
 
-  const makeUpstreamHeaders = (noRefererMode: boolean): Record<string, string> => {
+  const makeUpstreamHeaders = (
+    customReferer: string | null
+  ): Record<string, string> => {
     const hdrs: Record<string, string> = {
-      'User-Agent': noRefererMode ? 'okhttp/4.11.0' : BASE_USER_AGENT,
+      'User-Agent': customReferer ? BASE_USER_AGENT : 'okhttp/4.11.0',
       Accept: '*/*',
     };
-    if (!noRefererMode && stream.referer) {
-      hdrs.Referer = stream.referer;
+    if (customReferer) {
+      hdrs.Referer = customReferer;
     }
     if (picked.signCookie) {
       hdrs.Cookie = picked.signCookie;
@@ -1766,28 +1980,33 @@ export async function handleStreamProxy(
     }
   });
 
-  let upstreamResp = await fetch(picked.url, {
-    method: 'GET',
-    headers: makeUpstreamHeaders(isMobileSource),
-    signal: abortController.signal,
-  });
+  const refererCandidates: Array<string | null> = isMobileSource
+    ? [null, 'https://123moviesfree.club/', 'https://netfilm.world/']
+    : [
+        stream.referer || 'https://netfilm.world/',
+        'https://123moviesfree.club/',
+        'https://netfilm.world/',
+        null,
+      ];
 
-  // Fallback retry without Referer if CDN returns 403/429 (common on bcdn.hakunaymatata.com)
-  if (
-    (upstreamResp.status === 403 || upstreamResp.status === 429) &&
-    !isMobileSource
-  ) {
+  let upstreamResp: globalThis.Response | null = null;
+  for (const refCandidate of Array.from(new Set(refererCandidates))) {
     upstreamResp = await fetch(picked.url, {
       method: 'GET',
-      headers: makeUpstreamHeaders(true),
+      headers: makeUpstreamHeaders(refCandidate),
       signal: abortController.signal,
     });
+    if (upstreamResp.status !== 403 && upstreamResp.status !== 429) {
+      break;
+    }
   }
 
-  if (upstreamResp.status >= 400 || !upstreamResp.body) {
+  if (!upstreamResp || upstreamResp.status >= 400 || !upstreamResp.body) {
     res
       .status(502)
-      .json({ error: `Upstream stream error: ${upstreamResp.status}` });
+      .json({
+        error: `Upstream stream error: ${upstreamResp?.status || 'no response'}`,
+      });
     return;
   }
 
