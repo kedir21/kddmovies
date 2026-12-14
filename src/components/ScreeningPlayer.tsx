@@ -192,7 +192,13 @@ export function ScreeningPlayer({
     };
   }, [onClose, source]);
 
+  const activeResolveAbortRef = useRef<AbortController | null>(null);
+
   const loadMovieBox = useCallback(async () => {
+    activeResolveAbortRef.current?.abort();
+    const controller = new AbortController();
+    activeResolveAbortRef.current = controller;
+
     setMbLoading(true);
     setMbError(null);
     setMbPlayAttempt(0);
@@ -205,7 +211,10 @@ export function ScreeningPlayer({
         ep: episode,
         subjectId: mbSelectedCandidate?.subjectId,
         detailPath: mbSelectedCandidate?.detailPath,
+        signal: controller.signal,
       });
+      if (controller.signal.aborted) return;
+
       setMbData(resolved);
       if (resolved.candidates.length > 0) {
         setMbCandidates(resolved.candidates);
@@ -220,12 +229,15 @@ export function ScreeningPlayer({
       } else {
         setMbSelectedSourceIdx(0);
       }
-      if (!resolved.has_resource || resolved.sources.length === 0) {
+      if (!resolved.success || !resolved.has_resource || resolved.sources.length === 0) {
         setMbError(
-          'MovieBox returned no playable MP4 stream for this title or episode.'
+          resolved.error ||
+            'MovieBox returned no authorized playable MP4 stream for this title or episode.'
         );
       }
     } catch (err) {
+      if (controller.signal.aborted) return;
+      if (err instanceof DOMException && err.name === 'AbortError') return;
       setMbData(null);
       setMbError(
         err instanceof Error
@@ -233,7 +245,9 @@ export function ScreeningPlayer({
           : 'Unable to resolve MovieBox stream.'
       );
     } finally {
-      setMbLoading(false);
+      if (!controller.signal.aborted) {
+        setMbLoading(false);
+      }
     }
   }, [
     film.title,
@@ -248,8 +262,29 @@ export function ScreeningPlayer({
   useEffect(() => {
     if (source === 'moviebox') {
       loadMovieBox();
+    } else {
+      activeResolveAbortRef.current?.abort();
     }
+    return () => {
+      activeResolveAbortRef.current?.abort();
+    };
   }, [source, loadMovieBox]);
+
+  // Dispose previous HTML5 video buffers and abort active range streams on source change or unmount
+  useEffect(() => {
+    const vid = videoRef.current;
+    return () => {
+      if (vid) {
+        try {
+          vid.pause();
+          vid.removeAttribute('src');
+          vid.load();
+        } catch {
+          // Ignore teardown errors
+        }
+      }
+    };
+  }, [source, mbData?.matched.subject_id, mbSelectedSourceIdx, mbPlayAttempt]);
 
   const playbackAttempts = useMemo<PlaybackAttempt[]>(() => {
     if (!mbData || !mbData.has_resource || mbData.sources.length === 0) {

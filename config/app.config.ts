@@ -20,6 +20,8 @@ export interface AppConfig {
   requestTimeoutMs: number;
   /** Server port fallback when PORT env var is unset */
   port: number;
+  /** Allowed CORS origins for decoupled frontend deployments (e.g. Vercel -> separate backend) */
+  corsOrigins: string[];
 }
 
 export const appConfig: AppConfig = {
@@ -47,4 +49,5 @@ export const appConfig: AppConfig = {
   movieboxGatewaySecret: '',
   requestTimeoutMs: 20000,
   port: 3000,
+  corsOrigins: ['*'],
 };

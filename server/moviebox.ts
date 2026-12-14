@@ -988,13 +988,29 @@ export async function resolveMobileStream(
     let primaryStreamId: string | undefined;
     let signCookie: string | undefined;
 
+    const isStubStream = (
+      url: string,
+      durationSec?: number,
+      sizeVal?: string | number
+    ): boolean => {
+      if (url.includes('b164fbfb4347792950bdfbfb563d39d9')) return true;
+      const bytes = Number(sizeVal || 0);
+      const dur = Number(durationSec || 0);
+      if (url.includes('/other/') && dur > 0 && dur <= 35 && bytes > 0 && bytes < 2_500_000) {
+        return true;
+      }
+      return false;
+    };
+
     if (resourceRes.status === 'fulfilled') {
       const list =
         ((resourceRes.value.data as { list?: Array<Record<string, unknown>> })
           ?.list || []) as Array<Record<string, unknown>>;
       for (const item of list) {
         const url = String(item.resourceLink || '').trim();
-        if (!url) continue;
+        if (!url || isStubStream(url, Number(item.duration), item.size as string | number)) {
+          continue;
+        }
         const resVal = Number(item.resolution) || 0;
         const codec = String(item.codecName || 'h264');
         streams.push({
@@ -1020,7 +1036,12 @@ export async function resolveMobileStream(
         const sc = String(ps.signCookie || '').trim();
         if (!primaryStreamId && ps.id) primaryStreamId = String(ps.id);
         if (!signCookie && sc) signCookie = sc;
-        if (!url) continue;
+        if (
+          !url ||
+          isStubStream(url, Number(ps.duration), ps.size as string | number)
+        ) {
+          continue;
+        }
 
         if (fmt === 'MP4') {
           streams.push({
@@ -1384,7 +1405,71 @@ export async function resolveCaptions(
     }
   }
 
+  try {
+    const extRes = await mobileBffRequest(
+      '/wefeed-mobile-bff/subject-api/get-ext-captions',
+      'GET',
+      {
+        subjectId,
+        resourceId: targetStreamId || '0',
+        episode: stream.resolved_ep,
+      }
+    );
+    const extList =
+      ((extRes.data as { extCaptions?: MovieBoxCaption[]; captions?: MovieBoxCaption[] })
+        ?.extCaptions ||
+        (extRes.data as { captions?: MovieBoxCaption[] })?.captions ||
+        []) as MovieBoxCaption[];
+    if (extList.length > 0) return extList;
+  } catch {
+    // Ignore ext-captions lookup error
+  }
+
   return [];
+}
+
+const episodeCache = new Map<
+  string,
+  {
+    seasons: Array<{
+      season: number;
+      episode_count: number;
+      available_episodes: string;
+      resolutions: unknown[];
+    }>;
+    expiresAt: number;
+  }
+>();
+
+export async function getMobileEpisodes(subjectId: string) {
+  const now = Date.now();
+  const cached = episodeCache.get(subjectId);
+  if (cached && now < cached.expiresAt) {
+    return cached.seasons;
+  }
+
+  const json = await mobileBffRequest(
+    '/wefeed-mobile-bff/subject-api/season-info',
+    'GET',
+    { subjectId }
+  );
+  const rawSeasons =
+    ((json.data as { seasons?: Array<Record<string, unknown>> })?.seasons ||
+      []) as Array<Record<string, unknown>>;
+  const seasons = rawSeasons.map((s) => ({
+    season: Number(s.se || 1),
+    episode_count: Number(s.maxEp || 1),
+    available_episodes: String(s.allEp || ''),
+    resolutions: Array.isArray(s.resolutions) ? s.resolutions : [],
+  }));
+
+  if (episodeCache.size > 64) {
+    for (const [k, v] of episodeCache.entries()) {
+      if (v.expiresAt <= now) episodeCache.delete(k);
+    }
+  }
+  episodeCache.set(subjectId, { seasons, expiresAt: now + DETAIL_CACHE_TTL_MS });
+  return seasons;
 }
 
 export function sortMp4Streams<
@@ -1848,6 +1933,26 @@ export function getProvidersSnapshot() {
       threshold: CIRCUIT_BREAKER_THRESHOLD,
       window_seconds: CIRCUIT_BREAKER_SECONDS,
     },
+  };
+}
+
+export function getMovieBoxAvailability() {
+  const now = Date.now();
+  const h5Healthy = Array.from(providerState.values()).filter(
+    (st) => st.circuitOpenUntil <= now
+  ).length;
+  const mobileHealthy = Array.from(mobileProviderState.values()).filter(
+    (st) => st.circuitOpenUntil <= now
+  ).length;
+  const available = h5Healthy > 0 || mobileHealthy > 0;
+  return {
+    provider: 'MovieBox' as const,
+    available,
+    healthy_h5: h5Healthy,
+    healthy_mobile: mobileHealthy,
+    reason: available
+      ? undefined
+      : 'All MovieBox upstream hosts are currently unreachable or rate-limited.',
   };
 }
 

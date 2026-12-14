@@ -1,5 +1,15 @@
+import { buildApiUrl } from '../config/api';
+
+export interface StandardizedSubtitle {
+  language: string;
+  code?: string;
+  format: 'vtt' | 'srt';
+  url: string;
+}
+
 export interface MovieBoxStreamSource {
   id?: string;
+  quality?: string;
   resolution: string | null;
   resolutions?: number | string;
   format: string;
@@ -8,6 +18,7 @@ export interface MovieBoxStreamSource {
   duration?: number;
   codec?: string;
   sourceKind?: 'h5' | 'mobile-resource' | 'mobile-playinfo';
+  subtitles?: StandardizedSubtitle[];
 }
 
 export interface MovieBoxCaption {
@@ -38,6 +49,10 @@ export interface MovieBoxCandidate {
 }
 
 export interface MovieBoxResolveResponse {
+  provider: 'MovieBox';
+  success: boolean;
+  unavailable?: boolean;
+  error?: string;
   matched: {
     subject_id: string;
     detail_path: string;
@@ -53,6 +68,14 @@ export interface MovieBoxResolveResponse {
   hls: unknown[];
   dash: unknown[];
   captions: MovieBoxCaption[];
+}
+
+export interface MovieBoxAvailabilityStatus {
+  provider: 'MovieBox';
+  available: boolean;
+  healthy_h5: number;
+  healthy_mobile: number;
+  reason?: string;
 }
 
 export interface MovieBoxProviderEntry {
@@ -104,6 +127,19 @@ export interface MovieBoxDocsSpec {
   }>;
 }
 
+export async function fetchMovieBoxStatus(
+  signal?: AbortSignal
+): Promise<MovieBoxAvailabilityStatus> {
+  const timeoutSignal = AbortSignal.timeout(8000);
+  const combined = signal
+    ? AbortSignal.any([signal, timeoutSignal])
+    : timeoutSignal;
+  const res = await fetch(buildApiUrl('/api/moviebox/status'), {
+    signal: combined,
+  });
+  return res.json();
+}
+
 export async function resolveMovieBoxStream(params: {
   title: string;
   year?: number;
@@ -112,6 +148,7 @@ export async function resolveMovieBoxStream(params: {
   ep: number;
   subjectId?: string;
   detailPath?: string;
+  signal?: AbortSignal;
 }): Promise<MovieBoxResolveResponse> {
   const qs = new URLSearchParams({
     title: params.title,
@@ -127,7 +164,15 @@ export async function resolveMovieBoxStream(params: {
     }
   }
 
-  const res = await fetch(`/api/moviebox/resolve?${qs.toString()}`);
+  const timeoutSignal = AbortSignal.timeout(22000);
+  const combinedSignal = params.signal
+    ? AbortSignal.any([params.signal, timeoutSignal])
+    : timeoutSignal;
+
+  const res = await fetch(
+    buildApiUrl(`/api/moviebox/resolve?${qs.toString()}`),
+    { signal: combinedSignal }
+  );
   const data = await res.json();
   if (!res.ok) {
     throw new Error(data.error || 'Failed to resolve MovieBox stream.');
@@ -150,7 +195,9 @@ export function buildMovieBoxProxyUrl(
   });
   if (detailPath) qs.set('detail_path', detailPath);
   if (codec) qs.set('codec', codec);
-  return `/api/moviebox/stream/${encodeURIComponent(subjectId)}/proxy?${qs.toString()}`;
+  return buildApiUrl(
+    `/api/moviebox/stream/${encodeURIComponent(subjectId)}/proxy?${qs.toString()}`
+  );
 }
 
 export function buildMovieBoxSubtitleUrl(
@@ -165,19 +212,25 @@ export function buildMovieBoxSubtitleUrl(
     ep: String(ep),
   });
   if (detailPath) qs.set('detail_path', detailPath);
-  return `/api/moviebox/stream/${encodeURIComponent(
-    subjectId
-  )}/subtitles/${encodeURIComponent(lang)}?${qs.toString()}`;
+  return buildApiUrl(
+    `/api/moviebox/stream/${encodeURIComponent(
+      subjectId
+    )}/subtitles/${encodeURIComponent(lang)}?${qs.toString()}`
+  );
 }
 
 export async function fetchMovieBoxDocs(): Promise<MovieBoxDocsSpec> {
-  const res = await fetch('/api/moviebox/docs');
+  const res = await fetch(buildApiUrl('/api/moviebox/docs'), {
+    signal: AbortSignal.timeout(10000),
+  });
   if (!res.ok) throw new Error('Failed to load MovieBox API docs.');
   return res.json();
 }
 
 export async function fetchMovieBoxProviders(): Promise<MovieBoxProvidersSnapshot> {
-  const res = await fetch('/api/moviebox/providers');
+  const res = await fetch(buildApiUrl('/api/moviebox/providers'), {
+    signal: AbortSignal.timeout(10000),
+  });
   if (!res.ok) throw new Error('Failed to load MovieBox providers.');
   return res.json();
 }
@@ -185,7 +238,10 @@ export async function fetchMovieBoxProviders(): Promise<MovieBoxProvidersSnapsho
 export async function probeMovieBoxProviders(): Promise<{
   snapshot: MovieBoxProvidersSnapshot;
 }> {
-  const res = await fetch('/api/moviebox/providers/probe', { method: 'POST' });
+  const res = await fetch(buildApiUrl('/api/moviebox/providers/probe'), {
+    method: 'POST',
+    signal: AbortSignal.timeout(15000),
+  });
   if (!res.ok) throw new Error('Failed to probe providers.');
   return res.json();
 }
@@ -193,7 +249,10 @@ export async function probeMovieBoxProviders(): Promise<{
 export async function resetMovieBoxProviders(): Promise<{
   snapshot: MovieBoxProvidersSnapshot;
 }> {
-  const res = await fetch('/api/moviebox/providers/reset', { method: 'POST' });
+  const res = await fetch(buildApiUrl('/api/moviebox/providers/reset'), {
+    method: 'POST',
+    signal: AbortSignal.timeout(10000),
+  });
   if (!res.ok) throw new Error('Failed to reset providers.');
   return res.json();
 }

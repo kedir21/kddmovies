@@ -5,6 +5,7 @@ import {
   MediaKind,
   SeasonSummary,
 } from '../types/cinema';
+import { buildApiUrl } from '../config/api';
 
 const TMDB_POSTER_BASE = 'https://image.tmdb.org/t/p/w500';
 const TMDB_BACKDROP_BASE = 'https://image.tmdb.org/t/p/w1280';
@@ -278,13 +279,17 @@ export async function fetchHealthStatus(): Promise<{
   ok: boolean;
   tmdbConfigured: boolean;
 }> {
-  const res = await fetch('/api/health');
+  const res = await fetch(buildApiUrl('/api/health'), {
+    signal: AbortSignal.timeout(10000),
+  });
   if (!res.ok) return { ok: false, tmdbConfigured: false };
   return res.json();
 }
 
 export async function fetchTmdbDiscover(): Promise<DiscoverBundle> {
-  const res = await fetch('/api/tmdb/discover');
+  const res = await fetch(buildApiUrl('/api/tmdb/discover'), {
+    signal: AbortSignal.timeout(15000),
+  });
   if (!res.ok) {
     throw new Error('TMDB discover unavailable');
   }
@@ -345,7 +350,10 @@ export async function fetchTmdbBrowse(
   });
   if (genreId) params.set('genreId', String(genreId));
 
-  const res = await fetch(`/api/tmdb/browse?${params.toString()}`);
+  const res = await fetch(
+    buildApiUrl(`/api/tmdb/browse?${params.toString()}`),
+    { signal: AbortSignal.timeout(15000) }
+  );
   if (!res.ok) throw new Error('TMDB browse failed');
   const data = await res.json();
   const kind: MediaKind = type === 'tv' ? 'series' : 'film';
@@ -366,7 +374,10 @@ export async function searchTmdbCatalog(
   page = 1
 ): Promise<PaginatedTmdbResult> {
   const params = new URLSearchParams({ q: query, page: String(page) });
-  const res = await fetch(`/api/tmdb/search?${params.toString()}`);
+  const res = await fetch(
+    buildApiUrl(`/api/tmdb/search?${params.toString()}`),
+    { signal: AbortSignal.timeout(15000) }
+  );
   if (!res.ok) throw new Error('TMDB search failed');
   const data = await res.json();
   const items = ((data.results || []) as RawTmdbEntry[])
@@ -386,7 +397,10 @@ export async function fetchTmdbDetails(
   tmdbId: number
 ): Promise<FilmItem | null> {
   const mediaType = kind === 'series' ? 'tv' : 'movie';
-  const res = await fetch(`/api/tmdb/details/${mediaType}/${tmdbId}`);
+  const res = await fetch(
+    buildApiUrl(`/api/tmdb/details/${mediaType}/${tmdbId}`),
+    { signal: AbortSignal.timeout(15000) }
+  );
   if (!res.ok) throw new Error('TMDB details failed');
   const raw = (await res.json()) as RawTmdbEntry;
   return normalizeTmdbItem(raw, kind);
@@ -396,7 +410,10 @@ export async function fetchTmdbSeasonEpisodes(
   tmdbId: number,
   seasonNumber: number
 ): Promise<Episode[]> {
-  const res = await fetch(`/api/tmdb/tv/${tmdbId}/season/${seasonNumber}`);
+  const res = await fetch(
+    buildApiUrl(`/api/tmdb/tv/${tmdbId}/season/${seasonNumber}`),
+    { signal: AbortSignal.timeout(15000) }
+  );
   if (!res.ok) throw new Error('TMDB season failed');
   const data = (await res.json()) as RawTmdbSeason;
   return (data.episodes || []).map((ep) => ({

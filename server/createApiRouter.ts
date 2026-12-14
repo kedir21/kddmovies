@@ -5,7 +5,9 @@ import {
   bffRequest,
   getHealthSnapshot,
   getHomeOperatingList,
+  getMobileEpisodes,
   getMobileSubjectDetails,
+  getMovieBoxAvailability,
   getProvidersSnapshot,
   handleStreamProxy,
   isAllowedExternalMediaUrl,
@@ -140,6 +142,33 @@ function normalizeSubjectItem(sub: Record<string, unknown>) {
 
 export function createApiRouter(): Router {
   const router = express.Router();
+
+  // Safe CORS support for decoupled frontend deployments (e.g. Vercel + VITE_API_URL)
+  const allowedOrigins = (
+    process.env.CORS_ORIGIN?.trim()
+      ? process.env.CORS_ORIGIN.trim().split(',').map((o) => o.trim()).filter(Boolean)
+      : appConfig.corsOrigins
+  );
+  router.use((req: Request, res: Response, next) => {
+    const reqOrigin = req.headers.origin;
+    if (allowedOrigins.includes('*')) {
+      res.setHeader('Access-Control-Allow-Origin', '*');
+    } else if (reqOrigin && allowedOrigins.includes(reqOrigin)) {
+      res.setHeader('Access-Control-Allow-Origin', reqOrigin);
+      res.setHeader('Vary', 'Origin');
+    }
+    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
+    res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Range');
+    res.setHeader(
+      'Access-Control-Expose-Headers',
+      'Content-Length, Content-Range, Accept-Ranges, Content-Type'
+    );
+    if (req.method === 'OPTIONS') {
+      res.status(204).end();
+      return;
+    }
+    next();
+  });
 
   // Health & config status
   router.get('/health', (_req: Request, res: Response) => {
@@ -304,7 +333,15 @@ export function createApiRouter(): Router {
   });
 
   router.get('/moviebox/health', (_req: Request, res: Response) => {
-    res.json(getHealthSnapshot());
+    res.json({
+      ...getHealthSnapshot(),
+      ...getMovieBoxAvailability(),
+    });
+  });
+
+  router.get('/moviebox/status', (_req: Request, res: Response) => {
+    const availability = getMovieBoxAvailability();
+    res.status(availability.available ? 200 : 503).json(availability);
   });
 
   router.get('/moviebox/providers', (_req: Request, res: Response) => {
@@ -584,9 +621,38 @@ export function createApiRouter(): Router {
     }
   });
 
+  router.get('/moviebox/episodes/:subjectId', async (req: Request, res: Response) => {
+    try {
+      const subjectId = req.params.subjectId;
+      if (!isSafeToken(subjectId, 64)) {
+        res.status(400).json({ error: 'Invalid subjectId.' });
+        return;
+      }
+      const seasons = await getMobileEpisodes(subjectId);
+      res.json({ subject_id: subjectId, seasons });
+    } catch (err) {
+      const status = (err as { status?: number }).status || 502;
+      res.status(status).json({ error: 'Failed to load MovieBox episodes.' });
+    }
+  });
+
   // Smart TMDB -> MovieBox Dual-Layer auto-resolver (H5 + Mobile Signed BFF)
   router.get('/moviebox/resolve', async (req: Request, res: Response) => {
     try {
+      const availability = getMovieBoxAvailability();
+      if (!availability.available) {
+        res.status(503).json({
+          provider: 'MovieBox',
+          success: false,
+          unavailable: true,
+          error:
+            availability.reason ||
+            'MovieBox provider is temporarily unavailable.',
+          sources: [],
+        });
+        return;
+      }
+
       const title =
         typeof req.query.title === 'string' ? req.query.title.trim() : '';
       const year = parseBoundedInt(req.query.year, 0, 1900, 2100);
@@ -647,8 +713,11 @@ export function createApiRouter(): Router {
             : -100;
         if (candidates.length === 0 || bestScore < 55) {
           res.status(404).json({
+            provider: 'MovieBox',
+            success: false,
             error: `No MovieBox match found for "${title}".`,
             candidates: candidates.slice(0, 5),
+            sources: [],
           });
           return;
         }
@@ -683,20 +752,58 @@ export function createApiRouter(): Router {
           ).catch(() => [])
         : [];
 
-      const rawSources = (stream.data.streams || []).map((s) => ({
-        id: s.id,
-        resolution: s.resolutions ? `${String(s.resolutions).replace(/p$/i, '')}p` : null,
-        resolutions: s.resolutions,
-        format: s.format || 'MP4',
-        url: s.url || '',
-        size: s.size,
-        duration: s.duration,
-        codec: s.codecName || 'h264',
-        sourceKind: s.sourceKind,
-      }));
+      const normalizedSubtitles = captions.map((c) => {
+        const qs = new URLSearchParams({
+          se: String(resolvedSe),
+          ep: String(resolvedEp),
+        });
+        if (finalSlug) qs.set('detail_path', finalSlug);
+        return {
+          language: c.lanName || c.lan.toUpperCase(),
+          code: c.lan,
+          format: 'vtt' as const,
+          url: `/api/moviebox/stream/${encodeURIComponent(
+            chosenSubjectId
+          )}/subtitles/${encodeURIComponent(c.lan)}?${qs.toString()}`,
+        };
+      });
+
+      const rawSources = (stream.data.streams || []).map((s) => {
+        const resLabel = s.resolutions
+          ? `${String(s.resolutions).replace(/p$/i, '')}p`
+          : 'best';
+        const codec = String(s.codecName || 'h264');
+        const proxyQs = new URLSearchParams({
+          se: String(resolvedSe),
+          ep: String(resolvedEp),
+          res: resLabel,
+          codec,
+        });
+        if (finalSlug) proxyQs.set('detail_path', finalSlug);
+        const proxyUrl = `/api/moviebox/stream/${encodeURIComponent(
+          chosenSubjectId
+        )}/proxy?${proxyQs.toString()}`;
+
+        return {
+          id: s.id,
+          quality: resLabel,
+          resolution: resLabel,
+          resolutions: s.resolutions,
+          format: 'mp4',
+          url: proxyUrl,
+          size: s.size,
+          duration: s.duration,
+          codec,
+          sourceKind: s.sourceKind,
+          subtitles: normalizedSubtitles,
+        };
+      });
       const sources = sortMp4Streams(rawSources);
+      const hasPlayableSources = Boolean(stream.data.hasResource && sources.length > 0);
 
       res.json({
+        provider: 'MovieBox',
+        success: hasPlayableSources,
         matched: {
           subject_id: chosenSubjectId,
           detail_path: finalSlug,
@@ -707,7 +814,7 @@ export function createApiRouter(): Router {
         dubs: subjectDetails.dubs,
         se: resolvedSe,
         ep: resolvedEp,
-        has_resource: Boolean(stream.data.hasResource),
+        has_resource: hasPlayableSources,
         sources,
         hls: stream.data.hls || [],
         dash: stream.data.dash || [],
@@ -717,7 +824,13 @@ export function createApiRouter(): Router {
       const status = (err as { status?: number }).status || 502;
       const message =
         err instanceof Error ? err.message : 'Failed to resolve MovieBox stream.';
-      res.status(status).json({ error: message });
+      res.status(status).json({
+        provider: 'MovieBox',
+        success: false,
+        unavailable: status === 503,
+        error: message,
+        sources: [],
+      });
     }
   });
 
